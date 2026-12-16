@@ -1,264 +1,541 @@
-# Viewstamped Replication (VSR) Specification
+# Viewstamped Replication: Specification
 
-## Overview
+## 0. Source and Scope
 
-Viewstamped Replication is a consensus algorithm for building fault-tolerant distributed systems. VSR ensures that a collection of replicas agree on a sequence of operations, even in the presence of failures.
+This document distills the protocol described in:
 
-## Core Concepts
+> Barbara Liskov and James Cowling. *Viewstamped Replication Revisited*.
+> MIT-CSAIL-TR-2012-021, July 2012
+> ([`papers/vr-revisited.pdf`](papers/vr-revisited.pdf)).
 
-### Roles
-- **Primary**: The current leader that processes client requests and coordinates replication
-- **Backup**: Followers that maintain replicated state and can become primary
-- **Client**: External entities that submit operations to the system
+References of the form **[VRR §4.2]** point into that paper. It is the
+authority: if this document and the paper disagree, the paper is right and
+this document is wrong.
 
-### View
-A **view** is a configuration period with a designated primary. Views are numbered sequentially starting from 0.
-The primary for view `v` is determined by: `primary = configuration[v % length(configuration)]`
+Every rule is stated as a precondition and an effect on replica state, and
+every correctness property as a predicate over replica states. That makes the
+rules precise enough to check an implementation against. Where the paper
+leaves a detail implicit ("the presentation ignores minor details", VRR §4.1,
+§4.2) and a precise statement is needed, the rule is marked
+**(refinement)**. A refinement only makes explicit what the paper's
+correctness argument [VRR §8] already relies on. It never adds behaviour.
 
-### Operation Log
-Each replica maintains an ordered log of operations. Operations are identified by:
-- **View number**: The view in which the operation was proposed
-- **Operation number**: Sequential number within the view
-- **Operation**: The actual operation to execute
-- **Sender ID**: The replica that proposed the operation
+How a particular implementation conforms to this specification is recorded
+separately, in [`CONFORMANCE.md`](CONFORMANCE.md), which follows the same
+section numbering.
 
-### Replica State
-Each replica maintains:
-```elixir
-%Vsr.Replica{
-  replica_id: integer(),           # Unique identifier for this replica
-  view_number: integer(),          # Current view number
-  status: :normal | :view_change | :recovering,  # Current operational status
-  op_number: integer(),            # Highest operation number seen
-  commit_number: integer(),        # Highest committed operation number
-  log: [log_entry()],             # Ordered list of operations
-  configuration: [integer()],      # List of all replica IDs
-  primary: integer(),             # Current primary replica ID
-  store: term(),                  # State machine storage
-  client_table: term(),           # Client request deduplication
-  prepare_ok_count: %{integer() => integer()},  # Count of prepare-ok per operation
-  view_change_votes: %{integer() => boolean()}, # Votes for view change
-  last_normal_view: integer()     # Last view in normal operation
-}
+| Paper section | Topic | Covered here |
+|---|---|---|
+| §2 | Assumptions, replica groups | §1 |
+| §4 | Configuration, replica state, messages | §2–§4 |
+| §4.1 | Normal operation | §5 |
+| §4.2 | View changes | §6 |
+| §5.2 | State transfer | §7 |
+| §4.3, §4.5 | Recovery, client recovery | §8 |
+| §8 | Correctness | §9 |
+| §3, §4.4 | Service requirements | §10 |
+| §5.1, §5.3 | Checkpoints, log suffixes in DO-VIEW-CHANGE | Not covered |
+| §6 | Optimizations (witnesses, batching, fast reads) | Not covered |
+| §7 | Reconfiguration | Not covered: the configuration is fixed |
+
+---
+
+## 1. System Model [VRR §2.1, §2.2]
+
+- **Failures.** Nodes fail only by crashing. A node is either working
+  correctly or stopped. There are no Byzantine failures.
+- **Network.** Asynchronous. Messages may be **lost, delivered late,
+  delivered out of order, and delivered more than once**. A message that is
+  sent repeatedly is eventually delivered. Every rule below must stay safe
+  under all of these behaviours. The network is not assumed to be under
+  attack.
+- **Replica group.** The protocol is described for a group of exactly
+  `n = 2f + 1` replicas, which tolerates `f` faulty replicas. A **quorum** is
+  any `f + 1` distinct replicas. Any two quorums intersect (the *quorum
+  intersection property*). For a group of size `K` that is not of the form
+  `2f + 1`, `f` is the largest value with `2f + 1 <= K`, and a quorum has
+  `K - f` replicas. A larger group needs larger quorums but tolerates no more
+  failures [VRR §2.2].
+- **Determinism.** Replicas start in the same initial state, and operations
+  are deterministic [VRR §3, §4.4].
+
+---
+
+## 2. Configuration and Primary Selection [VRR §4]
+
+The **configuration** is a sorted array of the `2f + 1` replicas. The paper
+sorts by IP address; any total order works, as long as every replica and
+client computes the same one. A replica's **replica number** is its index in
+the configuration.
+
+```
+primary(v) = configuration[v mod n]
 ```
 
-## Algorithm Phases
+The primary is chosen round-robin. Its identity is not recorded in the state:
+it is always computed from the view number and the configuration.
 
-### 1. Normal Operation Phase
+---
 
-#### Client Request Processing
+## 3. Replica State [VRR Fig. 2]
 
-**Message**: Client sends operation to primary
-**Internal State Changes**:
-1. **Primary receives client request**:
-   - Checks if request already processed (client_table lookup)
-   - If duplicate: return cached result
-   - If new: increment `op_number`
-   - Create log entry: `{view_number, op_number, operation, replica_id}`
-   - Append to `log`
-   - Initialize `prepare_ok_count[op_number] = 1` (self-vote)
+| Variable | Initial value | Meaning |
+|---|---|---|
+| `configuration` | given | The sorted replica array (§2). |
+| `replica_number` | given | This replica's index in `configuration`. |
+| `view_number` | 0 | The current view. |
+| `status` | normal | One of `normal`, `view-change`, `recovering`. |
+| `op_number` | 0 | The op-number assigned to the most recently received request. |
+| `log` | empty | `op_number` entries, holding the requests received so far, in their assigned order. |
+| `commit_number` | 0 | The op-number of the most recently committed operation. |
+| `client_table` | empty | For each client: the number of its most recent request and, if that request has been executed, the result sent for it. |
+| `last_normal_view` | 0 | The latest view in which `status` was `normal`. This is the `v'` of DO-VIEW-CHANGE [VRR §4.2 step 2]. **(refinement: the paper defines the value but does not list it in Fig. 2)** |
 
-#### Prepare Phase
+**Log entries.** Entry `log[i]` holds the request assigned op-number `i`.
+For stating the invariants of §9 it is convenient to also record, with each
+entry, the view in which that op-number was assigned. The pair
+`(view, op-number)` is the entry's **viewstamp** [VRR §4.2]. Two operations
+can be assigned the same op-number only across a view change, and then the
+one from the later view prevails [VRR §4.2].
 
-**Message**: Primary sends `PREPARE(view, op-num, operation, commit-num)` to all backups
-**Internal State Changes**:
-1. **Backup receives PREPARE**:
-   - Validates `view >= view_number`
-   - If `op_number > length(log)`: append operation to `log`
-   - Update `op_number = max(op_number, received_op_number)`
-   - Send `PREPARE-OK(view, op-num, replica-id)` to primary
+**Quorum bookkeeping (refinement).** The paper requires responses "from
+different replicas" (f PREPARE-OKs from different backups, f+1 DO-VIEW-CHANGEs
+from different replicas, and so on). Because messages can be duplicated
+(§1), this bookkeeping is a **set of distinct replicas**, never a count of
+messages:
 
-2. **Primary receives PREPARE-OK**:
-   - Increment `prepare_ok_count[op_number]`
-   - If `prepare_ok_count[op_number] > majority`:
-     - Update `commit_number = max(commit_number, op_number)`
-     - Apply all operations where `log_op_number <= commit_number` to state machine
-     - Send `COMMIT(view, commit-num)` to all backups
+| Variable | Held by | Meaning |
+|---|---|---|
+| `prepare_oks[n]` | primary | Replicas known to have prepared op `n` in the current view, the primary included. |
+| `start_view_changes[v]` | any replica | Replicas from which a START-VIEW-CHANGE for view `v` has been received. |
+| `do_view_changes[v]` | `primary(v)` | DO-VIEW-CHANGE messages for view `v`, at most one per sending replica. |
 
-#### Commit Phase
+### 3.1 Structural invariants
 
-**Message**: Primary sends `COMMIT(view, commit-num)` to backups
-**Internal State Changes**:
-1. **Backup receives COMMIT**:
-   - Validates `view == view_number`
-   - If `commit_number < received_commit_number`:
-     - Update `commit_number = received_commit_number`
-     - Apply all operations where `log_op_number <= commit_number` to state machine
-     - Update client_table with results
+These hold in every reachable state of every replica:
 
-### 2. View Change Phase
+- **I1** The log has exactly `op_number` entries, numbered `1 .. op_number`.
+- **I2** `commit_number <= op_number`.
+- **I3** The service has executed exactly the operations in
+  `log[1 .. commit_number]`, in order, each exactly once.
+- **I4** Every entry's view is at most `view_number`.
+- **I5** Entry views do not decrease along the log.
+- **I6** `last_normal_view <= view_number`, and if `status` is `normal` then
+  `last_normal_view = view_number`.
 
-#### Detecting Primary Failure
+---
 
-**Trigger**: Backup detects primary timeout or failure
-**Internal State Changes**:
-1. **Backup initiates view change**:
-   - Increment `view_number`
-   - Set `status = :view_change`
-   - Calculate new `primary = configuration[view_number % length(configuration)]`
-   - Initialize `view_change_votes[replica_id] = true`
-   - Send `START-VIEW-CHANGE(view, replica-id)` to all replicas
+## 4. Messages [VRR §4]
 
-#### Start View Change Phase
+Every message from one replica to another carries the sender's current
+`view_number`, written `v` [VRR §4.1].
 
-**Message**: `START-VIEW-CHANGE(view, replica-id)` sent to all replicas
-**Internal State Changes**:
-1. **Replica receives START-VIEW-CHANGE**:
-   - If `view > view_number`:
-     - Update `view_number = view`
-     - Set `status = :view_change` 
-     - Update `primary = configuration[view % length(configuration)]`
-     - Set `view_change_votes[sender_id] = true`
-     - Send `START-VIEW-CHANGE-ACK(view, replica-id)` to sender
-   - If `count(view_change_votes) > majority`:
-     - Send `DO-VIEW-CHANGE(view, log, last_normal_view, op_number, commit_number, replica-id)` to new primary
+| Message | Fields | From → To |
+|---|---|---|
+| REQUEST | `op, c, s` | client → primary (on retry: all replicas) |
+| PREPARE | `v, m, n, k` | primary → other replicas |
+| PREPARE-OK | `v, n, i` | backup → primary |
+| REPLY | `v, s, x` | primary → client |
+| COMMIT | `v, k` | primary → other replicas |
+| START-VIEW-CHANGE | `v, i` | replica → all other replicas |
+| DO-VIEW-CHANGE | `v, l, v', n, k, i` | replica → new primary |
+| START-VIEW | `v, l, n, k` | new primary → other replicas |
+| GET-STATE | `v, n', i` | lagging replica → one other replica |
+| NEW-STATE | `v, l, n, k` | replica → lagging replica |
+| RECOVERY | `i, x` | recovering replica → all other replicas |
+| RECOVERY-RESPONSE | `v, x, l, n, k, j` | replica → recovering replica |
 
-#### Do View Change Phase
+`op` is an operation (with its arguments); `c` a client id; `s` a request
+number; `m` the client's REQUEST message; `n` and `n'` op-numbers; `k` a
+commit-number; `i` and `j` replica numbers; `l` a log; `v'` a
+`last_normal_view`; `x` a result (in REPLY) or a nonce (in recovery).
 
-**Message**: `DO-VIEW-CHANGE(view, log, last_normal_view, op_number, commit_number, replica-id)` sent to new primary
-**Internal State Changes**:
-1. **New primary receives DO-VIEW-CHANGE**:
-   - If `view >= view_number`:
-     - Merge received log with local log (take highest op_number entries)
-     - Update `view_number = view`
-     - Update `log = merged_log`
-     - Update `op_number = max(op_number, received_op_number)`
-     - Update `commit_number = max(commit_number, received_commit_number)`
-     - Set `status = :normal`
-     - Send `START-VIEW(view, log, op_number, commit_number)` to all other replicas
+These are all the messages of the protocol. The view change ends when replicas
+receive START-VIEW. There are no acknowledgements of START-VIEW-CHANGE or of
+START-VIEW.
 
-#### Start View Phase
+---
 
-**Message**: `START-VIEW(view, log, op_number, commit_number)` sent from new primary
-**Internal State Changes**:
-1. **Replica receives START-VIEW**:
-   - If `view >= view_number`:
-     - Update `view_number = view`
-     - Replace `log = received_log`
-     - Update `op_number = received_op_number`
-     - Update `commit_number = received_commit_number`
-     - Set `status = :normal`
-     - Update `primary = configuration[view % length(configuration)]`
-     - Apply all committed operations to state machine
-     - Send `VIEW-CHANGE-OK(view, replica-id)` to new primary
+## 5. Normal Operation [VRR §4.1]
 
-#### View Change Completion
+### 5.1 Which messages a replica processes
 
-**Message**: `VIEW-CHANGE-OK(view, replica-id)` sent to new primary
-**Internal State Changes**:
-1. **New primary receives VIEW-CHANGE-OK**:
-   - Set `view_change_votes[sender_id] = true`
-   - If `count(view_change_votes) > majority`:
-     - Clear `view_change_votes = %{}`
-     - Set `last_normal_view = view`
-     - Resume normal operation
+Replicas take part in processing client requests **only when their status is
+`normal`** [VRR §4.1]. For PREPARE, PREPARE-OK and COMMIT with view `v`:
 
-### 3. State Transfer Phase
+- If `status` is not `normal`: drop the message.
+- If `v < view_number`: drop it. The sender is behind.
+- If `v = view_number`: process it as described below.
+- If `v > view_number`: the receiver is behind. It does not process the
+  message. It first performs state transfer to view `v` (§7, case 2).
 
-#### Requesting State
+The first rule is essential to safety [VRR §8.1]. Once a replica has started
+a view change it must not accept PREPAREs from the old view. Otherwise the old
+primary could commit an operation the new primary never learns about.
 
-**Message**: Lagging replica sends `GET-STATE(view, op_number, replica-id)` to primary
-**Internal State Changes**:
-1. **Lagging replica initiates**:
-   - Detect it's behind (lower op_number or view_number)
-   - Send `GET-STATE(view_number, op_number, replica_id)` to primary
+### 5.2 Client request (primary) [VRR §4.1 steps 1–3]
 
-2. **Primary receives GET-STATE**:
-   - Package current state: `{view_number, log, op_number, commit_number}`
-   - Send `NEW-STATE(view, log, op_number, commit_number)` to requester
+Only the primary processes requests. **Backups ignore client requests**
+[VRR §4.1].
 
-#### Receiving State
+On REQUEST `op, c, s` at the primary, in status `normal`:
 
-**Message**: `NEW-STATE(view, log, op_number, commit_number)` sent from primary
-**Internal State Changes**:
-1. **Lagging replica receives NEW-STATE**:
-   - If `view >= view_number OR op_number > local_op_number`:
-     - Update `view_number = received_view`
-     - Replace `log = received_log`
-     - Update `op_number = received_op_number`
-     - Update `commit_number = received_commit_number`
-     - Set `status = :normal`
-     - Apply all committed operations to state machine
-     - Resume normal operation
+1. Compare `s` with `client_table[c]`.
+   - If `s` is smaller than the recorded request number: drop the request.
+   - If `s` equals the recorded request number and that request has been
+     executed: re-send the recorded REPLY.
+   - If `s` equals the recorded request number and that request has not been
+     executed yet: drop the request **(refinement: "if the request-number s
+     isn't bigger than the information in the table it drops the request",
+     and only an executed request has a response to re-send)**.
+2. Otherwise:
+   - `op_number := op_number + 1`; append the request to `log`.
+   - `client_table[c] := (s, no result yet)`.
+   - `prepare_oks[op_number] := {primary}`.
+   - Send PREPARE `v, m, op_number, commit_number` to the other replicas.
 
-## Message Types
+### 5.3 PREPARE (backup) [VRR §4.1 step 4]
 
-### Normal Operation Messages
-- `PREPARE(view, op-num, operation, commit-num)`
-- `PREPARE-OK(view, op-num, replica-id)`
-- `COMMIT(view, commit-num)`
+On PREPARE `v, m, n, k`, if accepted by §5.1:
 
-### View Change Messages
-- `START-VIEW-CHANGE(view, replica-id)`
-- `START-VIEW-CHANGE-ACK(view, replica-id)`
-- `DO-VIEW-CHANGE(view, log, last_normal_view, op_number, commit_number, replica-id)`
-- `START-VIEW(view, log, op_number, commit_number)`
-- `VIEW-CHANGE-OK(view, replica-id)`
+1. Backups process PREPAREs **in op-number order**. If `n > op_number + 1`,
+   the backup waits until it has entries for all earlier requests, doing
+   state transfer if needed (§7, case 1). It never adds an entry out of
+   order.
+2. If `n <= op_number`, the backup already has this entry from this view, and
+   it is the same request: within a view only the primary assigns
+   op-numbers, and it assigns each one once. The message is a duplicate. The
+   backup changes nothing and may re-send PREPARE-OK `v, n, i`
+   **(refinement: re-sending is one of the "minor details" VRR §4.1 leaves
+   out)**.
+3. If `n = op_number + 1`: `op_number := n`; append the request to `log`;
+   update `client_table` for the request's client; send PREPARE-OK `v, n, i`
+   to the primary.
+4. Then apply the commit-number `k` as COMMIT does (§5.5).
 
-### State Transfer Messages
-- `GET-STATE(view, op_number, replica-id)`
-- `NEW-STATE(view, log, op_number, commit_number)`
+Normal operation **never overwrites** a log entry. Logs are replaced only by
+START-VIEW (§6.4), state transfer (§7), and recovery (§8).
 
-### Client Messages
-- `REQUEST(operation, client-id, request-id)`
-- `REPLY(request-id, result)`
+### 5.4 PREPARE-OK (primary) [VRR §4.1 step 5]
 
-## Safety Properties
+A PREPARE-OK `v, n, i` says that replica `i` has prepared op `n` **and all
+earlier operations** [VRR §4.1 step 4].
 
-1. **Agreement**: All replicas execute the same operations in the same order
-2. **Integrity**: A replica executes an operation at most once
-3. **Validity**: Only proposed operations are executed
+On PREPARE-OK `v, n, i`, if accepted by §5.1:
 
-## Liveness Properties
+1. Add `i` to `prepare_oks[n']` for every uncommitted `n' <= n`.
+2. Op `n'` is **committed** once `prepare_oks[n']` holds `f + 1` distinct
+   replicas, that is the primary and `f` different backups.
+3. Execute committed operations strictly in op-number order. For each
+   operation, once all earlier ones have executed: make the up-call to the
+   service, set `commit_number` to its op-number, record the result in
+   `client_table`, and send REPLY `v, s, x` to the client.
 
-1. **Termination**: Every operation eventually executes (assuming eventual synchrony)
-2. **View Change**: System eventually selects a new primary when current primary fails
+### 5.5 COMMIT (backup) [VRR §4.1 steps 6–7]
 
-## State Machine Integration
+On COMMIT `v, k`, if accepted by §5.1, and likewise for the `k` in a PREPARE:
 
-The VSR protocol is agnostic to the underlying state machine. Operations are applied in order to maintain consistency:
+1. If `k <= commit_number`: nothing to do.
+2. The backup waits until it has the request in its log, doing state transfer
+   if needed (§7, case 1). It never advances `commit_number` past an entry it
+   does not have.
+3. Execute the operations from `commit_number + 1` up to `k` in order. For
+   each: make the up-call, increment `commit_number`, update
+   `client_table`. Backups **do not** send replies.
 
-```elixir
-defprotocol Vsr.StateMachine do
-  @doc "Apply an operation to the state machine"
-  def _apply_operation(state_machine, operation)
-  
-  @doc "Get current state for state transfer"
-  def _get_state(state_machine)
-  
-  @doc "Set state during state transfer"
-  def _set_state(state_machine, state)
-end
-```
+### 5.6 Idle primary [VRR §4.1 step 6, §4.2]
 
-## Log Storage Abstraction
+Usually the primary tells backups about commits through the commit-number in
+the next PREPARE. If no new client request arrives in time, the primary sends
+COMMIT `v, commit_number` instead. **COMMIT also serves as the heartbeat**:
+backups expect to hear from the primary regularly, through PREPARE or COMMIT.
+If a timeout expires without that, they start a view change (§6.1).
 
-The operation log can be implemented with different backends:
+### 5.7 Clients [VRR §4, §4.1, §4.5]
 
-```elixir
-defprotocol Vsr.Log do
-  @doc "Append operation to log"
-  def append(log, view, op_number, operation, sender_id)
-  
-  @doc "Get operation at index"
-  def get(log, index)
-  
-  @doc "Get all operations"
-  def get_all(log)
-  
-  @doc "Get operations from index onwards"
-  def get_from(log, index)
-  
-  @doc "Get log length"
-  def length(log)
-end
-```
+The client-side proxy records the configuration, the view-number it believes
+is current, its client id, and its current request number.
 
-## Correctness Conditions
+- A client has **at most one outstanding request** at a time.
+- Later requests have larger request numbers than earlier ones.
+- The client sends a request to the primary of the view it believes is
+  current. Every REPLY carries the current view-number, so the client can
+  keep track of the primary.
+- If the client gets no timely reply, it re-sends the request, with the same
+  request number, to **all** replicas. That way the request reaches the new
+  primary if the group has moved to a later view.
+- The client uses the request number to discard duplicate replies.
 
-1. **View Synchronization**: All replicas agree on current view
-2. **Log Consistency**: Replica logs are consistent up to commit point
-3. **Primary Completeness**: New primary has all committed operations
-4. **Monotonicity**: View numbers and operation numbers never decrease
+---
 
-This specification provides the foundation for implementing a correct and efficient VSR-based distributed system with clear understanding of internal state transitions.
+## 6. View Change [VRR §4.2]
+
+**Correctness condition.** Every operation that has been executed by an
+up-call at any replica must survive into the next view, in the same order it
+had when it was executed [VRR §4.2]. An executed operation was committed, so
+at least `f + 1` replicas have it in their logs. The view change gathers logs
+from `f + 1` replicas, so by quorum intersection at least one of them has
+every committed operation.
+
+### 6.1 Starting a view change [VRR §4.2 step 1]
+
+A replica starts a view change when:
+
+- its timer expires without a PREPARE or COMMIT from the primary of its view,
+  in which case the new view is `view_number + 1`; or
+- it receives a START-VIEW-CHANGE or DO-VIEW-CHANGE for a view larger than its
+  `view_number`, in which case the new view is that message's view.
+
+To start a view change to view `w`:
+
+1. If `status` is `normal`: `last_normal_view := view_number`. Otherwise
+   `last_normal_view` is unchanged, because it records the latest view in which
+   this replica was actually `normal`.
+2. `view_number := w`; `status := view-change`.
+3. Send START-VIEW-CHANGE `w, i` to all other replicas.
+
+### 6.2 START-VIEW-CHANGE [VRR §4.2 step 2]
+
+On START-VIEW-CHANGE `w, j`:
+
+- If `w < view_number`: drop it.
+- If `w > view_number`: start a view change to `w` (§6.1).
+- Add `j` to `start_view_changes[w]`.
+- Once `start_view_changes[view_number]` holds `f` replicas **other than this
+  one**, send DO-VIEW-CHANGE
+  `view_number, log, last_normal_view, op_number, commit_number, i` to
+  `primary(view_number)`, once per view. If this replica is the new primary,
+  its own DO-VIEW-CHANGE is one of the `f + 1` it waits for (§6.3).
+
+The START-VIEW-CHANGE round cannot be skipped. It ensures that before any
+replica commits to a view change, at least `f + 1` replicas know it is
+happening, which recovery depends on [VRR §8.2].
+
+### 6.3 DO-VIEW-CHANGE (new primary) [VRR §4.2 steps 3–4]
+
+On DO-VIEW-CHANGE `w, l, v', n, k, j` at `primary(w)`:
+
+- If `w < view_number`: drop it.
+- If `w > view_number`: start a view change to `w` (§6.1).
+- If view `w` has already started at this replica (`status` is `normal` in
+  view `w`): drop it.
+- Record the message in `do_view_changes[w]`, keeping **at most one message
+  per sender**. The new primary's own message counts once.
+- Once `do_view_changes[w]` holds messages from `f + 1` different replicas,
+  this replica included:
+  1. Take as the new `log` the one in the message with the largest `v'`. If
+     several messages share that largest `v'`, take the one among them with
+     the largest `n`. The chosen log is adopted **whole**. Logs are never
+     combined.
+  2. `op_number :=` the op-number of the topmost entry in the new log.
+  3. `commit_number :=` the largest `k` among the messages.
+  4. `view_number := w`; `status := normal`; `last_normal_view := w`.
+  5. Send START-VIEW `w, log, op_number, commit_number` to the other
+     replicas.
+  6. Start accepting client requests. Execute, in order, any committed
+     operations not yet executed here. Update `client_table` and send the
+     replies to the clients.
+
+The view change protocol selects the log from the most recent previously
+active view, ignoring logs from earlier views. This is how it resolves two
+operations that were given the same op-number [VRR §4.2].
+
+### 6.4 START-VIEW (other replicas) [VRR §4.2 step 5]
+
+On START-VIEW `w, l, n, k`:
+
+- Accept it only if `w > view_number`, or `w = view_number` and `status` is
+  `view-change`. Otherwise drop it **(refinement: a duplicate or late
+  START-VIEW for a view the replica is already `normal` in would undo PREPAREs
+  it has accepted since; the paper's filtering of duplicates, VRR §4.2, rules
+  this out)**.
+- `log := l`; `op_number := n`; `view_number := w`; `status := normal`;
+  `last_normal_view := w`; update `client_table`.
+- If the log has uncommitted operations (op-numbers above `k`), send
+  PREPARE-OK `w, n, i` to the primary. By §5.4 this one message covers every
+  uncommitted operation up to `n`.
+- Execute, in order, the committed operations up to `k` that it has not
+  executed before. Advance `commit_number` and update `client_table`.
+
+Replacing the log never changes an executed operation: an executed operation
+is committed, and the correctness condition above puts it in the same
+position in the new log.
+
+### 6.5 Client table across a view change (refinement)
+
+The paper has every replica update its `client_table` when it prepares a
+request (§5.3), executes one (§5.4, §5.5) or installs a new view (§6.3,
+§6.4). The table must agree with the replica's log. Otherwise a new primary
+could execute a re-sent request a second time. After installing a new log,
+the table records, for each client, the latest request in the log, and the
+result for each request that has executed.
+
+### 6.6 Failed view changes [VRR §4.2]
+
+A view change may not succeed, for example because the new primary fails. The
+replicas then start a further view change, with yet another primary.
+
+---
+
+## 7. State Transfer [VRR §5.2, §4.1]
+
+A replica that has fallen behind, but has not crashed, uses state transfer to
+catch up. There are two cases:
+
+1. **Missing requests in its current view.** It only needs the requests after
+   its `op_number`.
+2. **It has heard about a later view `w`.** It needs the requests after its
+   latest committed request, because requests after that may have been
+   reordered by the view change. It sets `op_number := commit_number`,
+   removes all entries after that from its log, and moves to view `w`
+   **(refinement: the replica must be in view `w` to have its GET-STATE
+   answered, below)**.
+
+It then sends GET-STATE `v, n', i` to one of the other replicas, where `v` is
+its `view_number` and `n'` its `op_number`.
+
+A replica answers a GET-STATE only if its `status` is `normal` and it is in
+view `v`. It sends NEW-STATE `v, l, n, k`, where `l` is its log after `n'`,
+`n` its `op_number` and `k` its `commit_number`.
+
+On NEW-STATE `v, l, n, k`: if the receiver is still in view `v` and its
+`op_number` is still `n'` **(refinement)**, it appends `l` to its log, sets
+`op_number := n`, updates `client_table`, and executes committed operations
+up to `k` as in §5.5. State transfer never moves `view_number` or
+`commit_number` backwards.
+
+---
+
+## 8. Recovery [VRR §4.3]
+
+A replica that recovers after a crash **must not** take part in request
+processing or view changes until it has a state at least as recent as when it
+failed. Otherwise it might forget that it prepared an operation. That
+operation could then be known to fewer than a quorum even though it
+committed, and be lost in a view change [VRR §4.3].
+
+The protocol meets this requirement **without writing to disk**:
+
+1. When a node comes back up after a crash, it sets `status := recovering`.
+   It needs the configuration: it can wait for messages from other group
+   members and fetch the configuration from one of them, or keep the
+   configuration on disk. It sends RECOVERY `i, x` to all other replicas,
+   where `x` is a nonce.
+2. Replica `j` answers a RECOVERY only when its `status` is `normal`. It
+   sends RECOVERY-RESPONSE `v, x, l, n, k, j`, where `v` is its view-number and
+   `x` is the nonce from the RECOVERY message. If `j` is the primary of its
+   view, `l`, `n` and `k` are its log, op-number and commit-number. Otherwise
+   they are nil.
+3. The recovering replica waits for at least `f + 1` RECOVERY-RESPONSEs from
+   different replicas, all with its nonce `x`. They must include one from the
+   primary of the latest view it learns of in those messages. It then takes
+   its state from that primary, sets `status := normal`, and the recovery is
+   complete.
+
+While a replica is `recovering` it takes part in neither request processing
+nor view changes. If a view change is in progress and the recovering replica
+would be the new primary, that view change cannot complete. The group then
+moves on to a further view change [VRR §4.3].
+
+The nonce must be fresh for each recovery, for example from a clock that
+always advances or from a counter kept on disk. Without it, a replica could
+combine responses to an earlier RECOVERY with responses to the current one
+and miss the latest state [VRR §8.2].
+
+**Disk-based alternative.** If a node records its state on disk before
+sending messages, it can rejoin as soon as it has reloaded that state: it has
+not forgotten anything it did before the crash. The original VR used this
+approach for the view change [VRR §4.3, §8.2]. The paper rejects it for
+normal operation because of the cost. The state written must include
+everything a node needs to resume as if it had never failed. A node that
+reloaded its log but not its view-number could accept PREPAREs from a deposed
+primary.
+
+### 8.1 Client recovery [VRR §4.5]
+
+A client that crashes and recovers must start with a request number larger
+than any it used before. It fetches its latest request number from the
+replicas and adds 2. Adding 2 keeps the next request number unique even if a
+request it sent before failing is still in transit.
+
+---
+
+## 9. Correctness Properties
+
+These properties are stated as predicates over the states of replicas and
+clients, and over runs. A **run** is any sequence of steps the system model
+(§1) permits: any interleaving of replicas and clients, with messages lost,
+delayed, reordered or duplicated, and with replicas crashing and recovering.
+
+Notation: `r.x` is variable `x` at replica `r`. The **committed prefix** of
+`r` is `r.log[1 .. r.commit_number]`. "Op `n` is committed in view `w`" means
+some replica executed op `n` while in view `w`.
+
+### 9.1 Per-replica properties
+
+Checked after every step:
+
+- **I1–I6** (§3.1).
+- **M1** `view_number` never decreases.
+- **M2** `commit_number` never decreases, and executed operations are never
+  undone.
+- **M3** While a replica stays `normal` in one view, its log only grows: each
+  step extends the previous log.
+
+### 9.2 Safety properties of the group
+
+- **S1 Agreement.** At every point in every run, for any two replicas, one's
+  committed prefix is a prefix of the other's. All replicas execute the same
+  operations in the same order.
+- **S2 Survival of committed operations.** If op `n` is committed in view `w`
+  with request `m`, then every replica that is `normal` in any view
+  `w' >= w` has `m` at position `n` of its log. Every committed operation
+  survives into all later views in its assigned position [VRR §8.1].
+- **S3 Quorum.** When op `n` is committed in view `w`, at least `f + 1`
+  different replicas have that request at position `n` of their logs.
+- **S4 One history per view.** Only `primary(w)` assigns op-numbers in view
+  `w`, and it starts view `w` at most once. So all START-VIEW messages for `w`
+  carry the same log, and any two entries with the same viewstamp are equal.
+- **S5 At-most-once execution.** For each client `c` and request number `s`,
+  no replica executes request `(c, s)` more than once, across re-sends and
+  view changes.
+- **S6 Validity.** Every executed operation came from some client's REQUEST.
+- **S7 Linearizability.** Every REPLY a client receives carries the result of
+  its operation at that operation's position in the agreed order (S1). The
+  history of requests and replies is linearizable with respect to the
+  service's sequential behaviour.
+- **S8 Recovery.** A replica that leaves `recovering` has a state at least as
+  recent as the one it had when it failed [VRR §8.2].
+
+### 9.3 Liveness properties [VRR §8.1, §8.2]
+
+These hold when timeouts are set well enough that view changes do not happen
+needlessly. They are not guaranteed in a network that is asynchronous forever.
+
+- **L1 Progress.** If at least `f + 1` non-failed replicas, including the
+  current primary, can communicate, client requests are executed.
+- **L2 View change.** If the primary fails and at least `f + 1` replicas can
+  communicate, they eventually move to a view whose primary is among them, and
+  that view starts.
+- **L3 Catch-up.** A replica that can communicate with a quorum eventually
+  reaches that quorum's commit-number.
+- **L4 Recovery.** If no more than `f` replicas fail at the same time, a
+  recovering replica eventually receives `f + 1` RECOVERY-RESPONSEs and
+  recovers.
+
+---
+
+## 10. Service Requirements [VRR §2.3, §3, §4.4]
+
+The protocol is independent of the service it replicates. The service:
+
+- starts in the same initial state at every replica;
+- executes operations deterministically, through an **up-call** made only for
+  committed operations, in op-number order, exactly once each per replica
+  (I3);
+- returns a result for each operation, which the primary sends to the client
+  in its REPLY.
+
+A service with non-deterministic operations, such as reading the clock, must
+have the primary predict the value and include it in the request recorded in
+the log, so that every replica executes with the same value [VRR §4.4].

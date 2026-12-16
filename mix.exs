@@ -41,7 +41,13 @@ defmodule Vsr.MixProject do
   defp docs do
     [
       main: "VsrServer",
-      extras: ["README.md", "CHANGELOG.md", "SPECIFICATION.md", "TELEMETRY_EVENTS.md"],
+      extras: [
+        "README.md",
+        "CHANGELOG.md",
+        "SPECIFICATION.md",
+        "CONFORMANCE.md",
+        "TELEMETRY_EVENTS.md"
+      ],
       groups_for_modules: [
         "Core": [VsrServer],
         "Messages": [
