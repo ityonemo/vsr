@@ -1,7 +1,8 @@
 /-
-The safety properties of `SPECIFICATION.md` §9 for behaviours without
-crashes: S1 Agreement, S2 Survival, S3 Quorum, S4 One history per view,
-I2/I6 with duplicate-free logs, and M1/M2 for every step.
+The safety properties of `SPECIFICATION.md` §9, for every behaviour, with
+replicas crashing and restarting from disk (§8): S1 Agreement, S2 Survival,
+S3 Quorum, S4 One history per view, I2/I6 with duplicate-free logs, and M1/M2 for
+every step.
 -/
 
 import Vrr.Actions
@@ -15,15 +16,23 @@ open VsrTla (card take_eq_of_prefix prefix_comparable nodup_eraseDups
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
-/-- Every state of a behaviour without crashes satisfies the invariant. -/
-theorem reachableNoCrash_inv {s : Sys c Cmd} (h : ReachableNoCrash s) : ∃ VL, Inv s VL := by
+/-- Every reachable state satisfies the invariant. -/
+theorem reachable_inv {s : Sys c Cmd} (h : Reachable s) : ∃ VL, Inv s VL := by
   induction h with
   | init hi => exact ⟨_, inv_init hi⟩
   | step _ hnext ih =>
     obtain ⟨VL, hinv⟩ := ih
+    obtain ⟨p, hstep | hstep⟩ := hnext
+    · obtain ⟨VL', _, _, hinv'⟩ := inv_step hinv hstep
+      exact ⟨VL', hinv'⟩
+    · exact ⟨VL, inv_restart hinv hstep⟩
+
+theorem ReachableNoCrash.reachable {s : Sys c Cmd} (h : ReachableNoCrash s) : Reachable s := by
+  induction h with
+  | init hi => exact .init hi
+  | step _ hnext ih =>
     obtain ⟨p, hstep⟩ := hnext
-    obtain ⟨VL', _, _, _, hinv'⟩ := inv_step hinv hstep
-    exact ⟨VL', hinv'⟩
+    exact .step ih ⟨p, Or.inl hstep⟩
 
 section props
 
@@ -105,26 +114,26 @@ theorem inv_quorum (h : Inv s VL) : Quorum s := by
 
 end props
 
-/-! ## The properties of §9, for behaviours without crashes -/
+/-! ## The properties of §9 -/
 
-theorem agreement {s : Sys c Cmd} (h : ReachableNoCrash s) : Agreement s := by
-  obtain ⟨VL, hinv⟩ := reachableNoCrash_inv h
+theorem agreement {s : Sys c Cmd} (h : Reachable s) : Agreement s := by
+  obtain ⟨VL, hinv⟩ := reachable_inv h
   exact inv_agreement hinv
 
-theorem survival {s : Sys c Cmd} (h : ReachableNoCrash s) : Survival s := by
-  obtain ⟨VL, hinv⟩ := reachableNoCrash_inv h
+theorem survival {s : Sys c Cmd} (h : Reachable s) : Survival s := by
+  obtain ⟨VL, hinv⟩ := reachable_inv h
   exact inv_survival hinv
 
-theorem quorum {s : Sys c Cmd} (h : ReachableNoCrash s) : Quorum s := by
-  obtain ⟨VL, hinv⟩ := reachableNoCrash_inv h
+theorem quorum {s : Sys c Cmd} (h : Reachable s) : Quorum s := by
+  obtain ⟨VL, hinv⟩ := reachable_inv h
   exact inv_quorum hinv
 
-theorem oneHistory {s : Sys c Cmd} (h : ReachableNoCrash s) : OneHistory s := by
-  obtain ⟨VL, hinv⟩ := reachableNoCrash_inv h
+theorem oneHistory {s : Sys c Cmd} (h : Reachable s) : OneHistory s := by
+  obtain ⟨VL, hinv⟩ := reachable_inv h
   exact inv_oneHistory hinv
 
-theorem wellFormed {s : Sys c Cmd} (h : ReachableNoCrash s) : WellFormed s := by
-  obtain ⟨VL, hinv⟩ := reachableNoCrash_inv h
+theorem wellFormed {s : Sys c Cmd} (h : Reachable s) : WellFormed s := by
+  obtain ⟨VL, hinv⟩ := reachable_inv h
   exact inv_wellFormed hinv
 
 /-- Of two prefix-comparable lists, the shorter is a prefix of the longer. -/
@@ -135,20 +144,23 @@ theorem prefix_of_comparable {α : Type} {A B : List α} (h : A <+: B ∨ B <+: 
   · rw [h.eq_of_length (Nat.le_antisymm h.length_le hlen)]
     exact VsrTla.prefix_self _
 
-/-- M1, M2: every step without a crash keeps views and committed prefixes growing. -/
-theorem monotone {s s' : Sys c Cmd} (h : ReachableNoCrash s) (hstep : NextNoCrash s s') :
-    Monotone s s' := by
-  obtain ⟨VL, hinv⟩ := reachableNoCrash_inv h
-  obtain ⟨p, hstep⟩ := hstep
-  obtain ⟨VL', _, _, hf, hinv'⟩ := inv_step hinv hstep
-  intro q
-  have pr := hf.procs_progress q
-  refine ⟨pr.view, pr.commit, ?_⟩
-  obtain ⟨w, _, hch, hca⟩ := committed_eq_chosen hinv q
-  obtain ⟨w', _, hch', hca'⟩ := committed_eq_chosen hinv' q
-  rw [hca, hca', ← hf.take_eq hch]
-  apply prefix_of_comparable (chosen_comparable hinv' (hf.chosen hch) hch')
-  rw [chosen_take_length (hf.chosen hch), chosen_take_length hch']
-  exact pr.commit
+/-- M1, M2: every step keeps views and committed prefixes growing. -/
+theorem monotone {s s' : Sys c Cmd} (h : Reachable s) (hstep : Next s s') : Monotone s s' := by
+  obtain ⟨VL, hinv⟩ := reachable_inv h
+  obtain ⟨p, hstep | hstep⟩ := hstep
+  · obtain ⟨VL', _, hf, hinv'⟩ := inv_step hinv hstep
+    intro q
+    have pr := hf.procs_progress q
+    refine ⟨pr.view, pr.commit, ?_⟩
+    obtain ⟨w, _, hch, hca⟩ := committed_eq_chosen hinv q
+    obtain ⟨w', _, hch', hca'⟩ := committed_eq_chosen hinv' q
+    rw [hca, hca', ← hf.take_eq hch]
+    apply prefix_of_comparable (chosen_comparable hinv' (hf.chosen hch) hch')
+    rw [chosen_take_length (hf.chosen hch), chosen_take_length hch']
+    exact pr.commit
+  · obtain ⟨_, hps, _⟩ := hstep
+    intro q
+    rw [hps]
+    exact ⟨Nat.le_refl _, Nat.le_refl _, VsrTla.prefix_self _⟩
 
 end Vrr

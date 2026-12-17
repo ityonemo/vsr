@@ -194,14 +194,15 @@ how a replica responds to a protocol message.
 | Case 2 (later view: move to the view in `view-change`, keep the log until NEW-STATE, then replace what follows `commit_number`; the correction in SPECIFICATION.md §7) | **Missing** | GET-STATE is sent only on a log conflict (~1197). The code does not truncate early, so the paper's bug does not arise, but it does not wait in `view-change` either. |
 | Answer only while `normal` in view `v` | **Fault (suspected)** | `get_state_impl` (~1280) answers in any status and any view (F10). |
 | Log suffix only | **Fault (deviation)** | Sends a snapshot (F19). |
+| PREPARE-OK after installing NEW-STATE (the correction in SPECIFICATION.md §7) | **Missing** | `new_state_impl` (~1339) sends no PREPARE-OK. |
 | Never move `view_number` or `commit_number` backwards | **Fault (suspected)** | `new_state_impl` (~1339) accepts `view >= view_number` and overwrites `commit_number` (F10). |
 
 ## 8. Recovery
 
 | Rule | Status | Notes |
 |---|---|---|
-| Recovery protocol | **Missing** | F11. |
-| Disk alternative (Substitution) | **Fault** | Only the log is durable (Maelstrom DETS). A restarted replica returns in view 0, `:normal`, and can accept PREPAREs from a deposed primary (F11). |
+| Durable state before sending (the correction in SPECIFICATION.md §8) | **Fault** | Only the log is durable (Maelstrom DETS). `view_number`, `status`, `last_normal_view` and whether DO-VIEW-CHANGE was sent are not. A restarted replica returns in view 0, `:normal`, and can accept PREPAREs from a deposed primary (F11). |
+| Diskless recovery protocol (the paper's, replaced) | Not required | Unsafe as written: SPECIFICATION.md §8. Not implemented, which is now correct. |
 
 ### 8.1 Client recovery
 

@@ -22,13 +22,25 @@ the paper are out of scope, as in `SPECIFICATION.md`.
   covers delay, reordering and duplication. A message a replica never takes
   is lost.
 * A step is one replica handling one event: a timer, a message, or a crash
-  and restart (§8 step 1).
+  and restart (§8).
 * Timers (§5.6, §6.1) may fire at any time, except that a primary does not
   time out on itself.
-* The nonce of §8 is a counter kept on disk across crashes, as §8 allows.
+* In the paper's diskless recovery, the nonce is a counter kept on disk
+  across crashes, as VRR §4.3 allows.
 * `op_number` is the length of `log` (I1).
 * The bookkeeping sets of §3 are computed from the messages received, as
   sets of distinct replicas.
+
+## Correction for §8: durable state
+
+VR Revisited §4.3 recovers a crashed replica without disk, from the other
+replicas. That loses committed operations: the messages a replica sent before
+it crashed stay in the network and still count, but the replica forgets them
+(`Vrr/Counterexample.lean`). As `SPECIFICATION.md` §8 now says, a replica
+writes its state to disk before it sends anything, and restarts from disk.
+Both crash rules are here: `restart` is the corrected one, and
+`crashDiskless` with `answerRecovery` and `recover` is the paper's, used only
+by `NextPaper`.
 
 ## Refinement for §7 case 2
 
@@ -38,6 +50,14 @@ counts in a view change meanwhile, with its old last-normal view, the cut
 can lose a committed operation. So it moves to the later view with status
 `view-change`, keeps its log until the NEW-STATE arrives, and replaces
 everything after its commit-number then.
+
+## Correction for §7: acknowledging a NEW-STATE
+
+In VR Revisited a replica that installs a NEW-STATE sends nothing. With only
+`f + 1` replicas up, the primary then waits forever for that backup's
+PREPARE-OK on the operations it received. So, as `SPECIFICATION.md` §7 now
+says, it sends PREPARE-OK for its new op-number, as after START-VIEW (§6.4).
+`Vrr/Temporal.lean` uses this.
 -/
 
 import VsrTla.Proofs.Actions
@@ -305,7 +325,8 @@ def answerGetState : Prop :=
 /--
 §7: a replica installs a NEW-STATE for its view, sent for its op-number
 (case 1) or, while it waits after a later view (case 2), for its
-commit-number.
+commit-number. (correction) It then acknowledges its new op-number with a
+PREPARE-OK, as §6.4 has replicas do after START-VIEW.
 -/
 def acceptNewState : Prop :=
   let ps := s.procs p
@@ -320,16 +341,24 @@ def acceptNewState : Prop :=
             status := .normal
             lastNormalView := ps.viewNum
             commitNum := max ps.commitNum k })) ∧
-    s'.msgs = s.msgs
+    s'.msgs = s.msgs ++ [.prepareOk ps.viewNum n p.val]
 
 /-! ## Recovery (§8) -/
 
 /--
-§8 step 1: a replica crashes and restarts. It loses its state but for the
-nonce counter, and sends RECOVERY. At most `f` replicas are recovering at a
-time (§1).
+§8 (correction): a replica crashes and restarts from its disk. It wrote its
+state there before sending anything, so it comes back with all of it: to the
+protocol a restart changes nothing.
 -/
-def crash : Prop :=
+def restart : Prop :=
+  (s.procs p).status ≠ .recovering ∧ s'.procs = s.procs ∧ s'.msgs = s.msgs
+
+/--
+The paper's §4.3 step 1, without disk: a replica crashes and restarts. It
+loses its state but for the nonce counter, and sends RECOVERY. At most `f`
+replicas are recovering at a time (§1).
+-/
+def crashDiskless : Prop :=
   let ps := s.procs p
   ps.status ≠ .recovering ∧
     ((replicas c).filter fun q => (s.procs q).status == .recovering).length < c.f ∧
@@ -338,7 +367,7 @@ def crash : Prop :=
         dvcSent := false, nonce := ps.nonce + 1 } ∧
     s'.msgs = s.msgs ++ [.recovery p.val (ps.nonce + 1)]
 
-/-- §8 step 2: a normal replica answers RECOVERY; only a primary sends its log. -/
+/-- The paper's §4.3 step 2: a normal replica answers RECOVERY; only a primary sends its log. -/
 def answerRecovery : Prop :=
   let ps := s.procs p
   ps.status = .normal ∧
@@ -348,7 +377,7 @@ def answerRecovery : Prop :=
           (if primary c ps.viewNum = p then some (ps.log, ps.commitNum) else none) p.val i]
 
 /--
-§8 step 3: with RECOVERY-RESPONSEs for its nonce from `f + 1` different
+The paper's §4.3 step 3: with RECOVERY-RESPONSEs for its nonce from `f + 1` different
 replicas, including the primary of the latest view among them, take that
 primary's state.
 -/
@@ -374,7 +403,10 @@ def Step : Prop :=
     acceptCommit p s s' ∨ timeout p s s' ∨ higherViewChange p s s' ∨
     sendDoViewChange p s s' ∨ startView p s s' ∨ acceptStartView p s s' ∨
     laterView p s s' ∨ requestState p s s' ∨ answerGetState p s s' ∨
-    acceptNewState p s s' ∨ answerRecovery p s s' ∨ recover p s s'
+    acceptNewState p s s'
+
+/-- The paper's diskless recovery, steps 2 and 3. -/
+def PaperRecovery : Prop := answerRecovery p s s' ∨ recover p s s'
 
 end actions
 
@@ -386,8 +418,8 @@ def initProc : ProcState Cmd :=
 
 def Init (s : Sys c Cmd) : Prop := s.msgs = [] ∧ s.procs = fun _ => initProc
 
-/-- Any step, crashes included. -/
-def Next (s s' : Sys c Cmd) : Prop := ∃ p, Step p s s' ∨ crash p s s'
+/-- Any step, crashes and restarts from disk included. -/
+def Next (s s' : Sys c Cmd) : Prop := ∃ p, Step p s s' ∨ restart p s s'
 
 /-- A step that is not a crash. -/
 def NextNoCrash (s s' : Sys c Cmd) : Prop := ∃ p, Step p s s'
@@ -400,6 +432,14 @@ inductive Reachable : Sys c Cmd → Prop where
 inductive ReachableNoCrash : Sys c Cmd → Prop where
   | init {s} : Init s → ReachableNoCrash s
   | step {s s'} : ReachableNoCrash s → NextNoCrash s s' → ReachableNoCrash s'
+
+/-- A step under the paper's rules as written: crashes lose state, and §4.3 recovers it. -/
+def NextPaper (s s' : Sys c Cmd) : Prop :=
+  ∃ p, Step p s s' ∨ PaperRecovery p s s' ∨ crashDiskless p s s'
+
+inductive ReachablePaper : Sys c Cmd → Prop where
+  | init {s} : Init s → ReachablePaper s
+  | step {s s'} : ReachablePaper s → NextPaper s s' → ReachablePaper s'
 
 /-! ## Properties (§9) -/
 
