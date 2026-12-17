@@ -29,6 +29,11 @@ defmodule Vsr.Laws.ReplicaCountersTest do
       requires: ReplicaProperties.counters_consistent?(replica),
       ensures:
         ReplicaProperties.step_keeps_counters?(replica, %GetRequestNumber{client_id: client_id}),
-      proof: ~LEAN"exact grn_law replica client_id requires"
+      proof: ~LEAN"exact Grn.grn_law replica client_id requires"
+
+    law step_keeps_counters(replica, event),
+      requires: ReplicaProperties.well_formed?(replica, event),
+      ensures: ReplicaProperties.step_keeps_counters?(replica, event),
+      proof: ~LEAN"exact step_law replica event requires"
   end
 end

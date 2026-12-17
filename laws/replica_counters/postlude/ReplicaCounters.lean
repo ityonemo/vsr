@@ -16,7 +16,7 @@ the exceptions a step raises (a crash), so what they need of a step is
 
 open Lynx
 
-namespace Elixir.Vsr.Laws.ReplicaCountersTest
+namespace Elixir.Vsr.Laws.ReplicaCountersTest.Grn
 
 /-- A computation that returns a value `P` holds of, or raises an Erlang
 exception (anything but `exhausted`, which no handler catches). -/
@@ -285,4 +285,4 @@ theorem grn_law (replica client_id : Term)
         Except.ok Term.true :=
   ⟨0, fun _ _ => keeps_of_returns _ _ _ (step_grn _ client_id (Counters_of_counters requires))⟩
 
-end Elixir.Vsr.Laws.ReplicaCountersTest
+end Elixir.Vsr.Laws.ReplicaCountersTest.Grn

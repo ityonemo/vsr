@@ -644,6 +644,7 @@ defmodule Vsr.Replica do
   defp rebuild_client_table(replica) do
     executed =
       replica.client_table
+      |> Map.to_list()
       |> Enum.filter(fn {_client_id, {_request_number, result}} -> result != :pending end)
       |> Map.new()
 
@@ -1086,11 +1087,10 @@ defmodule Vsr.Replica do
 
   defp log_entries_from(log, op_number), do: Enum.filter(log, &(&1.op_number >= op_number))
 
-  defp log_entries_range(log, start_op, end_op) do
-    log
-    |> Enum.filter(&(&1.op_number >= start_op and &1.op_number <= end_op))
-    |> Enum.sort_by(& &1.op_number)
-  end
+  # The log holds its entries in op-number order, so filtering keeps them in
+  # the order they execute.
+  defp log_entries_range(log, start_op, end_op),
+    do: Enum.filter(log, &(&1.op_number >= start_op and &1.op_number <= end_op))
 
   # A normal primary sends heartbeats and does not time out on itself; every
   # other replica runs the primary-inactivity timer (§5.6, §6.1, §6.6).
