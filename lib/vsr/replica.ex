@@ -213,7 +213,15 @@ defmodule Vsr.Replica do
 
   @doc "The state that must be durable before the replica sends anything (§8)."
   @spec durable_state(t()) :: VsrServer.durable_state()
-  def durable_state(replica), do: Map.take(replica, @durable_fields)
+  def durable_state(replica) do
+    %{
+      view_number: replica.view_number,
+      status: replica.status,
+      last_normal_view: replica.last_normal_view,
+      commit_number: replica.commit_number,
+      do_view_change_sent: replica.do_view_change_sent
+    }
+  end
 
   @doc "Replaces the state machine's state, which the application's callbacks change."
   @spec put_inner(t(), term()) :: t()
@@ -938,8 +946,8 @@ defmodule Vsr.Replica do
 
     if length(messages) > div(replica.cluster_size - 1, 2) and
          Map.has_key?(replica.do_view_changes, replica.node_id) do
-      best = Enum.max_by(messages, &{&1.last_normal_view, length(&1.log)})
-      commit_number = messages |> Enum.map(& &1.commit_number) |> Enum.max()
+      best = best_do_view_change(messages)
+      commit_number = Enum.reduce(messages, 0, &max(&1.commit_number, &2))
 
       Telemetry.execute(
         [:state, :status_change],
@@ -974,6 +982,16 @@ defmodule Vsr.Replica do
       replica
     end
   end
+
+  # The first DO-VIEW-CHANGE with the largest last_normal_view, then the
+  # largest op-number (§6.3).
+  defp best_do_view_change([first | rest]) do
+    Enum.reduce(rest, first, fn message, best ->
+      if log_rank(message) > log_rank(best), do: message, else: best
+    end)
+  end
+
+  defp log_rank(message), do: {message.last_normal_view, length(message.log)}
 
   # §6.4: accepted only from another replica, for a later view, or for the
   # current one while still in view-change.
