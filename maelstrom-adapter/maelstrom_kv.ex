@@ -189,6 +189,9 @@ defmodule MaelstromKv do
           Vsr.Client.start_link(
             replicas: VsrServer.configuration(),
             client_id: [node_id, maelstrom_client, state.incarnation],
+            # The incarnation makes the id new each time the node starts, so
+            # there is no earlier request number to recover (§8.1).
+            recover: false,
             send: &send_request(&1, &2, node_id, replica)
           )
 
@@ -215,7 +218,7 @@ defmodule MaelstromKv do
     do: proxy_request(["cas", key, cas_from, to], maelstrom_client, from, state)
 
   defp do_client_reply(%ClientReply{client_id: client_id} = client_reply, _from, state) do
-    deliver_reply(client_id, ClientReply.reply(client_reply), state)
+    deliver_reply(client_id, client_reply.message, state)
     {:reply, :ok, state}
   end
 
@@ -252,13 +255,13 @@ defmodule MaelstromKv do
     end
   end
 
-  # REPLY goes to the node hosting the client's proxy.
+  # Messages for a client go to the node hosting its proxy.
   def send_reply([node_id | _] = client_id, reply, state) do
     if node_id == VsrServer.node_id() do
       deliver_reply(client_id, reply, state)
     else
       VsrServer.node_id()
-      |> Message.new(node_id, ClientReply.new(client_id, reply))
+      |> Message.new(node_id, %ClientReply{client_id: client_id, message: reply})
       |> JSON.encode!()
       |> IO.puts()
     end

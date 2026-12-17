@@ -83,6 +83,7 @@ how a replica responds to a protocol message.
 | NEW-STATE | Conforms | `NewState`: `v, l, n, k`, and the sender (F19 corrected). |
 | RECOVERY, RECOVERY-RESPONSE | Not required | Unused once state is durable (SPECIFICATION.md §8). |
 | (extra) `Heartbeat`, `StartViewChangeAck`, `ViewChangeOk` | **Corrected** | Removed (F18, F20). |
+| (extra) `GetRequestNumber`, `RequestNumber` | Conforms | The exchange by which a restarted client fetches its latest request number (§8.1). The paper does not define its messages. |
 
 ## 5. Normal Operation
 
@@ -214,7 +215,7 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Restart with request number `latest + 2` | **Missing** | `Vsr.Client` has no way to fetch its latest request number (F28). A client whose id is its pid, the default, restarts as a new client, and a Maelstrom node's proxies take the node's incarnation into their ids, so neither reuses a client id. A client given a fixed `:client_id` must not be restarted under it. |
+| Restart with request number `latest + 2` | **Corrected** | A `Vsr.Client` given a fixed `:client_id` recovers before its first request (F28). It sends `GetRequestNumber` to every replica until `f + 1` different replicas answer with `RequestNumber`, the latest request number in their client tables (0 if none), and numbers its next request the largest answer plus 2. Any replica answers, in any status. The paper says only that the client fetches the number from the replicas; asking `f + 1` makes the answer at least the number of every committed request, since a committed request is in the log and client table of `f + 1` replicas and is never removed from either. A client whose id is its pid, the default, is a new client after a restart and skips recovery; so do a Maelstrom node's proxies, whose ids include the node's incarnation. |
 
 ## 9. Correctness Properties
 
@@ -229,6 +230,9 @@ all pass:
 | `three_replicas_test.exs` `two_clients` | Three replicas, two clients, one request each. |
 | `view_change_test.exs` | Three replicas; two turns, each a write (to `:r0` or `:r1`, the primaries of views 0 and 1) or the timeout of any replica. |
 | `restart_test.exs` | Three replicas; two turns, each a write (to `:r0` or `:r1`), a backup's timeout, or the crash and restart of any replica. |
+| `lossy_network_test.exs` `lossy_normal_operation` | Three replicas; three turns, each a write to the primary or a network fault at any replica: the next message it receives is lost, duplicated, or delayed past the one after it. |
+| `lossy_network_test.exs` `lossy_view_change` | Three replicas; two turns, each a network fault or the timeout of any replica. |
+| `client_recovery_test.exs` | Three replicas, one client; four turns, each a write or, once, a client restart that recovers its request number from any two replicas. |
 
 **What they check.**
 - I1–I5 at every step.
@@ -240,11 +244,14 @@ all pass:
 - Deliberately breaking the server confirms the check catches faults.
   - With `do_view_change_sent` dropped from the durable fields, `restart_test.exs` fails: a replica that sent DO-VIEW-CHANGE restarts and comes back without the flag.
   - With the re-sent REPLY for an executed request removed, `single_replica_test.exs` fails: the re-sent REQUEST is appended again, which no model step does.
+  - With the gap check of PREPARE removed, `lossy_network_test.exs` fails, and the laws on an in-order network all pass: a backup that lost PREPARE 1 appends PREPARE 2 as its first entry.
+  - With replicas answering `GetRequestNumber` with 0, `client_recovery_test.exs` fails: the restarted client reuses request number 2 and gets the recorded REPLY of a different write.
 - The law clients play the client proxy themselves, not `Vsr.Client`: a Lynx client receives nothing but replies to its calls. `Vsr.LawKv.request/3` calls a replica, which sends the REQUEST to itself and answers the call when it, as primary, sends the REPLY. A write sent to a replica that is not the primary is ignored, as the spec has it, and the client gives up on it.
 
 **Limits.**
 - The bounds are small. Three turns of the view-change nemesis exhaust the 14 GB the check is given, so longer runs are unexplored.
-- Lynx delivers messages between two processes in order and loses none, so within these bounds a replica rarely, if ever, falls behind far enough to need state transfer (§7). State transfer rests mainly on its unit tests.
+- Lynx delivers messages between two processes in order and loses none. Only `lossy_network_test.exs` adds loss, duplication and reordering, one fault per turn, as `Vsr.Laws.RefinedServer` ("Network faults") describes; there a backup that loses a PREPARE falls behind and catches up by state transfer (§7). Faults combined with writes and view changes in one run are beyond its bounds.
+- Lynx appears to deliver the messages a replica receives in the order they were sent, so a backup a client asks for its request number has already handled every PREPARE the primary sent before. The laws therefore never see a lagging backup answer, and asking a single replica instead of `f + 1` passes them. The `f + 1` rule rests on the argument in §8.1.
 - The refinement is to a transcription of the model: the Elixir of `Vsr.Laws.Refinement` is checked against `lean/Vrr/Model.lean` by reading, not by proof.
 
 The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to the spec after that, and pass the same laws.
@@ -306,4 +313,4 @@ The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to t
 | F25 | corrected | 6.1, 6.3 | Higher-view DO-VIEW-CHANGE did not start a view change. |
 | F26 | fixed | 6.3, 6.4 | After a view change, committed operations were not executed, `last_normal_view` was not set, and `op_number` came from the message rather than the log. |
 | F27 | fixed | 6.2 | A replica that joined a view change on another's START-VIEW-CHANGE did not count itself and needed `f + 1` others; with `n = 3` and the primary down the view change stalled. Found by isolating the unit tests from the live cluster. |
-| F28 | missing | 8.1 | A client cannot fetch its latest request number after a restart. |
+| F28 | corrected | 8.1 | A client could not fetch its latest request number after a restart. |

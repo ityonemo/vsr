@@ -57,7 +57,8 @@ defmodule Maelstrom.Stdio do
     Vsr.Message.StartView,
     Vsr.Message.GetState,
     Vsr.Message.NewState,
-    Vsr.Message.Request
+    Vsr.Message.Request,
+    Vsr.Message.GetRequestNumber
   ]
 
   def route_message(%{body: %{__struct__: type}} = message) when type in @vsr_messages do

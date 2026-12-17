@@ -86,4 +86,13 @@ defimpl JSON.Encoder, for: Vsr.Message.Request do
   end
 end
 
+defimpl JSON.Encoder, for: Vsr.Message.GetRequestNumber do
+  def encode(%Vsr.Message.GetRequestNumber{} = get_request_number, opts) do
+    get_request_number
+    |> Map.from_struct()
+    |> Map.put("type", "get_request_number")
+    |> JSON.Encoder.encode(opts)
+  end
+end
+
 # Control Messages

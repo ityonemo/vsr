@@ -21,13 +21,32 @@ defmodule Vsr.Laws.RefinedServer do
   kept, which is a delay of those messages. In the model a restart changes
   nothing (`Vrr.restart`), so the check is that the abstract state is the
   same after it.
+
+  ## Network faults
+
+  Lynx loses no message, and delivers the messages between two processes in
+  the order they were sent. The protocol must tolerate a network that loses,
+  duplicates and reorders them (SPECIFICATION.md §1), so the message
+  `{:law_fault, kind}` makes the replica treat the next VSR message it
+  receives as the network would:
+
+    * `:drop` — lose it
+    * `:duplicate` — handle it twice
+    * `:delay` — hold it until the following VSR message has been handled,
+      then handle it; if none follows, it is lost
+
+  Lynx explores where the fault lands among the replica's deliveries, so
+  every message can meet each fault. Every message that is handled is
+  checked as any other. A lost message is no step; a duplicate is a message
+  already in the model's network, which only ever grows.
   """
 
   use GenServer
 
   alias Vsr.Laws.Refinement
 
-  defstruct [:vsr, :args, known: %{}]
+  # `fault` is nil, a pending fault kind, or `{:holding, info}` while delaying.
+  defstruct [:vsr, :args, fault: nil, known: %{}]
 
   @impl true
   def init({module, opts} = args) do
@@ -58,18 +77,35 @@ defmodule Vsr.Laws.RefinedServer do
     {:noreply, check(state, vsr, :restart)}
   end
 
-  def handle_info({:"$vsr", message} = info, state) do
-    start()
-    received = Refinement.message(message, state.vsr.node_id)
-    state = %{state | known: Refinement.learn(state.known, received)}
-    {:noreply, vsr} = VsrServer.handle_info(info, state.vsr)
-    {:noreply, check(state, vsr, {:info, info}, [received])}
-  end
+  def handle_info({:law_fault, kind}, state) when kind in [:drop, :duplicate, :delay],
+    do: {:noreply, %{state | fault: kind}}
+
+  def handle_info({:"$vsr", _}, %{fault: :drop} = state),
+    do: {:noreply, %{state | fault: nil}}
+
+  def handle_info({:"$vsr", _} = info, %{fault: :duplicate} = state),
+    do: {:noreply, %{state | fault: nil} |> deliver(info) |> deliver(info)}
+
+  def handle_info({:"$vsr", _} = info, %{fault: :delay} = state),
+    do: {:noreply, %{state | fault: {:holding, info}}}
+
+  def handle_info({:"$vsr", _} = info, %{fault: {:holding, held}} = state),
+    do: {:noreply, %{state | fault: nil} |> deliver(info) |> deliver(held)}
+
+  def handle_info({:"$vsr", _} = info, state), do: {:noreply, deliver(state, info)}
 
   def handle_info(message, state) do
     start()
     {:noreply, vsr} = VsrServer.handle_info(message, state.vsr)
     {:noreply, check(state, vsr, {:info, message})}
+  end
+
+  defp deliver(state, {:"$vsr", message} = info) do
+    start()
+    received = Refinement.message(message, state.vsr.node_id)
+    state = %{state | known: Refinement.learn(state.known, received)}
+    {:noreply, vsr} = VsrServer.handle_info(info, state.vsr)
+    check(state, vsr, {:info, info}, [received])
   end
 
   defp start, do: Process.put(:law_outbox, [])

@@ -33,12 +33,16 @@ defmodule Vsr.LawKv do
   the REQUEST to itself as a VSR message and records the caller. When the
   replica, as primary, sends a REPLY to that client, `send_reply/3` answers
   the call. A replica that is not the primary ignores the REQUEST, so the
-  call is never answered.
+  call is never answered. `request_number/2` does the same for
+  GET-REQUEST-NUMBER, which every replica answers.
   """
 
   use VsrServer
 
+  alias Vsr.Message.GetRequestNumber
+  alias Vsr.Message.Reply
   alias Vsr.Message.Request
+  alias Vsr.Message.RequestNumber
 
   defstruct data: %{}, peers: %{}
 
@@ -56,6 +60,13 @@ defmodule Vsr.LawKv do
   """
   def request(server, %Request{} = request, timeout \\ :infinity),
     do: GenServer.call(server, {:law_request, request}, timeout)
+
+  @doc """
+  Sends GET-REQUEST-NUMBER for `client_id` to a replica and returns its
+  answer, a `Vsr.Message.RequestNumber`.
+  """
+  def request_number(server, client_id),
+    do: GenServer.call(server, {:law_get_request_number, client_id}, :infinity)
 
   @doc """
   The sequential specification of the service: applies one operation to the
@@ -88,12 +99,11 @@ defmodule Vsr.LawKv do
     {:reply, :ok, %{state | peers: peers}}
   end
 
-  def handle_call({:law_request, request}, from, state) do
-    waiter = {request.client_id, request.request_number, from}
-    Process.put(:law_waiters, [waiter | Process.get(:law_waiters, [])])
-    send(self(), {:"$vsr", request})
-    {:noreply, state}
-  end
+  def handle_call({:law_request, request}, from, state),
+    do: wait(request.client_id, {:reply, request.request_number}, from, request, state)
+
+  def handle_call({:law_get_request_number, client_id}, from, state),
+    do: wait(client_id, :request_number, from, %GetRequestNumber{client_id: client_id}, state)
 
   def handle_commit(operation, state) do
     {data, result} = apply_operation(state.data, operation)
@@ -109,18 +119,29 @@ defmodule Vsr.LawKv do
 
   def load_state(_state), do: Process.get(:law_disk)
 
-  def send_reply(client_id, reply, _vsr_state),
-    do: Process.put(:law_waiters, answer(Process.get(:law_waiters, []), client_id, reply))
-
-  defp answer([], _client_id, _reply), do: []
-
-  defp answer([{client_id, request_number, from} | rest], client_id, reply)
-       when request_number == reply.request_number do
-    GenServer.reply(from, reply)
-    answer(rest, client_id, reply)
+  def send_reply(client_id, message, _vsr_state) do
+    waiters = answer(Process.get(:law_waiters, []), client_id, awaited(message), message)
+    Process.put(:law_waiters, waiters)
   end
 
-  defp answer([waiter | rest], client_id, reply), do: [waiter | answer(rest, client_id, reply)]
+  defp wait(client_id, awaited, from, message, state) do
+    Process.put(:law_waiters, [{client_id, awaited, from} | Process.get(:law_waiters, [])])
+    send(self(), {:"$vsr", message})
+    {:noreply, state}
+  end
+
+  defp awaited(%Reply{request_number: request_number}), do: {:reply, request_number}
+  defp awaited(%RequestNumber{}), do: :request_number
+
+  defp answer([], _client_id, _awaited, _message), do: []
+
+  defp answer([{client_id, awaited, from} | rest], client_id, awaited, message) do
+    GenServer.reply(from, message)
+    answer(rest, client_id, awaited, message)
+  end
+
+  defp answer([waiter | rest], client_id, awaited, message),
+    do: [waiter | answer(rest, client_id, awaited, message)]
 
   def get_state(state), do: state.data
   def set_state(state, data), do: %{state | data: data}

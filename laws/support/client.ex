@@ -13,7 +13,7 @@ defmodule Vsr.Laws.Client do
       client does when it gets no timely reply (only after a first request)
 
   It sends REQUEST to `:r0`, the primary of view 0, and records the result of
-  every REPLY it receives as `{request_number, result}`, which the laws
+  every REPLY it receives as `{request_number, operation, result}`, which the laws
   compare against the committed log.
   """
 
@@ -57,6 +57,6 @@ defmodule Vsr.Laws.Client do
     }
 
     reply = LawKv.request(client.server, request)
-    %{client | replies: [{client.request_number, reply.result} | client.replies]}
+    %{client | replies: [{client.request_number, client.last, reply.result} | client.replies]}
   end
 end

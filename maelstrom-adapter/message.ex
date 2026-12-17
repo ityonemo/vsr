@@ -95,7 +95,8 @@ defmodule Maelstrom.Message.Types do
     "start_view" => Vsr.Message.StartView,
     "get_state" => Vsr.Message.GetState,
     "new_state" => Vsr.Message.NewState,
-    "request" => Vsr.Message.Request
+    "request" => Vsr.Message.Request,
+    "get_request_number" => Vsr.Message.GetRequestNumber
   }
 
   @maelstrom_messages Map.new(
@@ -127,6 +128,12 @@ defmodule Maelstrom.Message.Types do
   require Logger
 
   # Convert JSON map to appropriate body struct
+  def body_from_json_map(%{"type" => "client_reply"} = body) do
+    ClientReply
+    |> body_from_json_map(body)
+    |> ClientReply.decode()
+  end
+
   # Messages that carry a log: its entries arrive as JSON objects.
   def body_from_json_map(%{"type" => type} = body)
       when type in ["new_state", "do_view_change", "start_view"] do

@@ -55,6 +55,8 @@ defmodule Vsr.MixProject do
           Vsr.Message,
           Vsr.Message.Request,
           Vsr.Message.Reply,
+          Vsr.Message.GetRequestNumber,
+          Vsr.Message.RequestNumber,
           Vsr.Message.Prepare,
           Vsr.Message.PrepareOk,
           Vsr.Message.Commit,

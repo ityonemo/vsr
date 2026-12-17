@@ -337,7 +337,9 @@ defmodule VsrServer do
 
   alias Vsr.Telemetry
   alias Vsr.Configuration
+  alias Vsr.Message.GetRequestNumber
   alias Vsr.Message.Reply
+  alias Vsr.Message.RequestNumber
   alias Vsr.Message.Request
   alias Vsr.Message.Prepare
   alias Vsr.Message.PrepareOk
@@ -688,14 +690,19 @@ defmodule VsrServer do
   @callback log_clear(log :: term) :: new_log :: term
 
   @doc """
-  Sends REPLY to a client (SPECIFICATION.md §5.4), addressed by its client id.
+  Sends a message to a client, addressed by its client id: a REPLY
+  (SPECIFICATION.md §5.4), or the answer to a restarted client asking for its
+  latest request number (§8.1).
 
-  The default sends `{:"$vsr_reply", reply}` to the client id as a process or
-  registered name, as `Vsr.Client` expects. Override it when clients are
+  The default sends `{:"$vsr_reply", message}` to the client id as a process
+  or registered name, as `Vsr.Client` expects. Override it when clients are
   reached by another transport.
   """
-  @callback send_reply(client_id :: term, reply :: Vsr.Message.Reply.t(), inner_state :: term) ::
-              term
+  @callback send_reply(
+              client_id :: term,
+              message :: Vsr.Message.Reply.t() | Vsr.Message.RequestNumber.t(),
+              inner_state :: term
+            ) :: term
 
   @typedoc """
   The replica state that must reach stable storage before the replica sends
@@ -1005,6 +1012,21 @@ defmodule VsrServer do
     else
       {:noreply, state}
     end
+  end
+
+  # §8.1: a restarted client fetches its latest request number. Any replica
+  # answers from its client table, in any status: the client takes the
+  # largest answer of f + 1 replicas.
+  defp get_request_number_impl(%GetRequestNumber{client_id: client_id}, state) do
+    request_number =
+      case Map.fetch(state.client_table, client_id) do
+        {:ok, {recorded, _}} -> recorded
+        :error -> 0
+      end
+
+    answer = %RequestNumber{replica: state.node_id, request_number: request_number}
+    state.module.send_reply(client_id, answer, state.inner)
+    {:noreply, state}
   end
 
   # REPLY `v, s, x` to the client (§5.4), which the client id addresses.
@@ -2077,6 +2099,7 @@ defmodule VsrServer do
   defp route_vsr_message(vsr_message, state) do
     case vsr_message do
       %Request{} -> request_impl(vsr_message, state)
+      %GetRequestNumber{} -> get_request_number_impl(vsr_message, state)
       %Prepare{} -> prepare_impl(vsr_message, state)
       %PrepareOk{} -> prepare_ok_impl(vsr_message, state)
       %Commit{} -> commit_impl(vsr_message, state)

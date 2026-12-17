@@ -26,6 +26,9 @@ defmodule Vsr.Client do
       replica. Defaults to sending `{:"$vsr", message}` to the node id as a
       process or registered name, as the default `c:VsrServer.send_vsr/3`
       does; a name that is not registered loses the message.
+    * `:recover` — whether to fetch the latest request number from the
+      replicas before the first request (see below). Defaults to `true` when
+      `:client_id` is given, `false` otherwise.
     * `:view` — the view the client believes is current (default 0)
     * `:retry_interval` — milliseconds to wait for a REPLY before re-sending
       to all replicas (default 1000)
@@ -34,16 +37,30 @@ defmodule Vsr.Client do
   ## Client ids and restarts
 
   SPECIFICATION.md §8.1 has a client that restarts continue with a request
-  number larger than any it used. A client whose id is its pid restarts with
-  a new id, so its numbering starts afresh safely. A client given a fixed
-  `:client_id` must not be restarted under it.
+  number larger than any it used: it fetches its latest request number from
+  the replicas and adds 2. A client that recovers sends
+  `Vsr.Message.GetRequestNumber` to every replica, re-sending each
+  `retry_interval`, until `f + 1` different replicas have answered with
+  `Vsr.Message.RequestNumber`. Requests made meanwhile wait.
+
+  The largest of `f + 1` answers is at least the number of any request that
+  committed: a committed request is in the log, and so in the client table,
+  of `f + 1` replicas, and committed requests are never removed from either.
+  Any `f + 1` replicas include one of those. A request sent before the crash
+  that had not committed is the client's only outstanding one, numbered at
+  most one more, so adding 2 skips past it.
+
+  A client whose id is its pid restarts with a new id, so it need not
+  recover.
   """
 
   use GenServer
 
   alias Vsr.Configuration
+  alias Vsr.Message.GetRequestNumber
   alias Vsr.Message.Reply
   alias Vsr.Message.Request
+  alias Vsr.Message.RequestNumber
 
   defstruct [
     :replicas,
@@ -54,7 +71,9 @@ defmodule Vsr.Client do
     request_number: 0,
     outstanding: nil,
     waiting: [],
-    timer: nil
+    timer: nil,
+    # While recovering, the answers so far, replica => request number; nil once recovered.
+    recovering: nil
   ]
 
   @doc "Starts a linked client. See the module documentation for the options."
@@ -75,14 +94,17 @@ defmodule Vsr.Client do
 
   @impl true
   def init(opts) do
-    {:ok,
-     %__MODULE__{
-       replicas: Keyword.fetch!(opts, :replicas),
-       client_id: Keyword.get(opts, :client_id, self()),
-       send: Keyword.get(opts, :send, &send_to_process/2),
-       view: Keyword.get(opts, :view, 0),
-       retry_interval: Keyword.get(opts, :retry_interval, 1000)
-     }}
+    state = %__MODULE__{
+      replicas: Keyword.fetch!(opts, :replicas),
+      client_id: Keyword.get(opts, :client_id, self()),
+      send: Keyword.get(opts, :send, &send_to_process/2),
+      view: Keyword.get(opts, :view, 0),
+      retry_interval: Keyword.get(opts, :retry_interval, 1000)
+    }
+
+    if Keyword.get(opts, :recover, Keyword.has_key?(opts, :client_id)),
+      do: {:ok, ask_request_number(%{state | recovering: %{}})},
+      else: {:ok, state}
   end
 
   @impl true
@@ -105,6 +127,29 @@ defmodule Vsr.Client do
   # A duplicate REPLY, or one for a request that was already answered.
   def handle_info({:"$vsr_reply", %Reply{}}, state), do: {:noreply, state}
 
+  def handle_info({:"$vsr_reply", %RequestNumber{} = answer}, %{recovering: answers} = state)
+      when is_map(answers) do
+    answers = Map.put(answers, answer.replica, answer.request_number)
+
+    if map_size(answers) > div(length(state.replicas) - 1, 2) do
+      if state.timer, do: Process.cancel_timer(state.timer)
+      # The next request is numbered the largest answer plus 2.
+      latest = answers |> Map.values() |> Enum.max()
+      state = %{state | recovering: nil, timer: nil, request_number: latest + 1}
+      {:noreply, send_next(state)}
+    else
+      {:noreply, %{state | recovering: answers}}
+    end
+  end
+
+  # An answer that came after recovery finished.
+  def handle_info({:"$vsr_reply", %RequestNumber{}}, state), do: {:noreply, state}
+
+  def handle_info(:ask_request_number, %{recovering: answers} = state) when is_map(answers),
+    do: {:noreply, ask_request_number(state)}
+
+  def handle_info(:ask_request_number, state), do: {:noreply, state}
+
   def handle_info(
         {:retry, request_number},
         %{outstanding: {%Request{request_number: request_number} = request, _from}} = state
@@ -115,6 +160,14 @@ defmodule Vsr.Client do
 
   # A retry for a request that has since been answered.
   def handle_info({:retry, _request_number}, state), do: {:noreply, state}
+
+  defp ask_request_number(state) do
+    message = %GetRequestNumber{client_id: state.client_id}
+    Enum.each(state.replicas, &state.send.(&1, message))
+    %{state | timer: Process.send_after(self(), :ask_request_number, state.retry_interval)}
+  end
+
+  defp send_next(%{recovering: answers} = state) when is_map(answers), do: state
 
   defp send_next(%{outstanding: nil, waiting: [{operation, from} | waiting]} = state) do
     request_number = state.request_number + 1

@@ -388,14 +388,17 @@ defmodule Maelstrom.Message.MessageTest do
 
     test "converts a client reply, carrying an Erlang result, correctly" do
       reply = %Vsr.Message.Reply{view: 2, request_number: 3, result: {:error, :not_found}}
-      client_reply = ClientReply.new(["n1", "c1", 7], reply)
+      client_reply = %ClientReply{client_id: ["n1", "c1", 7], message: reply}
 
       json_map = Message.new("n0", "n1", client_reply) |> JSON.encode!() |> JSON.decode!()
 
-      assert %Message{body: %ClientReply{client_id: ["n1", "c1", 7]} = decoded} =
-               Message.from_json_map(json_map)
+      assert %Message{body: ^client_reply} = Message.from_json_map(json_map)
+    end
 
-      assert ClientReply.reply(decoded) == reply
+    test "converts a get_request_number message correctly" do
+      message = Message.new("n1", "n0", %Vsr.Message.GetRequestNumber{client_id: ["n1", "c1", 7]})
+      json_map = message |> JSON.encode!() |> JSON.decode!()
+      assert Message.from_json_map(json_map) == message
     end
 
     test "handles complex nested data structures" do

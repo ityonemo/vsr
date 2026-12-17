@@ -30,6 +30,28 @@ defmodule Vsr.Message do
     @type t :: %__MODULE__{view: non_neg_integer(), request_number: pos_integer(), result: term()}
   end
 
+  defmodule GetRequestNumber do
+    @moduledoc """
+    Sent by a client that restarts to every replica, to fetch its latest
+    request number (SPECIFICATION.md §8.1). The paper does not name the
+    messages of this exchange; this one and `RequestNumber` are this
+    implementation's.
+    """
+    @enforce_keys [:client_id]
+    defstruct @enforce_keys
+  end
+
+  defmodule RequestNumber do
+    @moduledoc """
+    A replica's answer to `GetRequestNumber`: the latest request number its
+    client table records for the client, 0 if none, and the replica's node id.
+    """
+    @enforce_keys [:replica, :request_number]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{replica: term(), request_number: non_neg_integer()}
+  end
+
   # Normal Operation Messages
   defmodule Prepare do
     @moduledoc """

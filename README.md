@@ -15,7 +15,7 @@ A distributed consensus system implementing the Viewstamped Replication (VSR) pr
 ✅ **Implemented Components**
 - Sequential operation validation with gap detection
 - COMMIT as the primary's heartbeat, for failure detection
-- Client proxy (`Vsr.Client`): one outstanding request, re-sent to every replica on timeout
+- Client proxy (`Vsr.Client`): one outstanding request, re-sent to every replica on timeout; a restarted client recovers its request number from `f + 1` replicas
 - Automatic view change triggering on primary timeout
 - Memory management (cleanup of committed operation metadata)
 - Pluggable state machines, log storage, and communication layers
@@ -29,8 +29,6 @@ A distributed consensus system implementing the Viewstamped Replication (VSR) pr
 - See [TELEMETRY_EVENTS.md](TELEMETRY_EVENTS.md) for complete event documentation
 
 ## Current Limitations
-
-⚠️ **Client Restart Under a Fixed Id**: A `Vsr.Client` cannot fetch its latest request number from the replicas after a restart (VR Revisited §4.5). A client whose id is its pid, the default, restarts as a new client; a client given a fixed `:client_id` must not be restarted under it.
 
 ⚠️ **No Reconfiguration Support**: The implementation assumes a static cluster with fixed membership. Dynamic addition or removal of replicas (reconfiguration protocol from the VSR paper) is not currently supported.
 
