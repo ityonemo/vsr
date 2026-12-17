@@ -472,6 +472,10 @@ before the crash, so it needs no recovery protocol [VRR §4.3]. The
 `recovering` status and the RECOVERY and RECOVERY-RESPONSE messages are not
 used.
 
+A replica whose disk is lost cannot rejoin under its old identity: a blank
+replacement is the diskless case above. Replacing it needs reconfiguration
+[VRR §7], which this document does not cover.
+
 The paper rejects writing to disk in normal operation because of its cost,
 and instead recovers a replica from the others without disk, as follows
 [VRR §4.3]:

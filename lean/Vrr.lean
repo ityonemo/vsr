@@ -7,3 +7,4 @@ import Vrr.Counterexample
 import Vrr.Liveness
 import Vrr.Auxiliary
 import Vrr.Temporal
+import Vrr.Fairness

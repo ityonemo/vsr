@@ -5,7 +5,8 @@ A behaviour is an infinite sequence of states, each step a step of the
 protocol (or no change). The assumptions, from some time `T` on, are those of
 partial synchrony once the network has settled:
 
-* only the replicas of a set `G` of `f + 1` act, and none restarts;
+* only the replicas of a set `G` of at least `f + 1` act; any replica may
+  restart from disk (§8), which changes nothing;
 * timers are accurate: a replica of `G` times out only when its view's
   primary is outside `G`, and then it eventually does (§6.1);
 * weak fairness: a step a replica of `G` can keep taking, it eventually takes.
@@ -14,7 +15,10 @@ partial synchrony once the network has settled:
 
 The conclusion: eventually there is a view `V` whose primary is in `G`, with
 all of `G` normal in `V` from then on, and every operation the primary of `V`
-holds is eventually committed at every replica of `G`.
+holds is eventually committed at every replica of `G`. Since `G` may be
+any replicas that communicate, beyond a quorum, this covers L3: a replica
+that can communicate with a quorum catches up with it. `Vrr/Fairness.lean`
+shows behaviours meeting these assumptions exist from every reachable state.
 
 The proof:
 
@@ -84,7 +88,8 @@ def WF (σ : Nat → Sys c Cmd) (A : Sys c Cmd → Sys c Cmd → Prop) : Prop :=
 structure Run (G : List (Replica c)) (σ : Nat → Sys c Cmd) (T : Nat) : Prop where
   init : Init (σ 0)
   next : ∀ i, σ (i + 1) = σ i ∨ Next (σ i) (σ (i + 1))
-  after : ∀ i, T ≤ i → σ (i + 1) = σ i ∨ ∃ p ∈ G, StepT G p (σ i) (σ (i + 1))
+  after : ∀ i, T ≤ i → σ (i + 1) = σ i ∨ (∃ p, restart p (σ i) (σ (i + 1))) ∨
+    ∃ p ∈ G, StepT G p (σ i) (σ (i + 1))
 
 /-- Weak fairness for the replicas of `G`. -/
 structure Fair (G : List (Replica c)) (σ : Nat → Sys c Cmd) : Prop where
@@ -370,14 +375,40 @@ section settle
 
 variable {G : List (Replica c)} {σ : Nat → Sys c Cmd} {T : Nat}
 
-theorem exists_mem_of_length {G : List (Replica c)} (hlen : G.length = c.f + 1) :
+theorem exists_mem_of_length {G : List (Replica c)} (hlen : c.f + 1 ≤ G.length) :
     ∃ g, g ∈ G := by
   cases G with
   | nil => simp at hlen
   | cons g _ => exact ⟨g, List.mem_cons_self ..⟩
 
+/-- A restart from disk leaves the state as it was (§8). -/
+theorem restart_eq {p : Replica c} {s s' : Sys c Cmd} (h : restart p s s') : s' = s := by
+  obtain ⟨_, hps, hms⟩ := h
+  cases s
+  cases s'
+  simp only at hps hms
+  subst hps hms
+  rfl
+
+/-- A list that names every replica of `G` but `P` has at least `f` distinct entries. -/
+theorem card_ge_of_others' {G : List (Replica c)} (hnd : G.Nodup) (hlen : c.f + 1 ≤ G.length)
+    {P : Replica c} (hP : P ∈ G) {l : List Nat} (hmem : ∀ q ∈ G, q ≠ P → q.val ∈ l) :
+    card l ≥ c.f := by
+  have hnd' : ((G.erase P).map Fin.val).Nodup :=
+    VsrTla.nodup_map_of_inj (hnd.erase P) (fun _ _ _ _ e => Fin.ext e)
+  have hsub : ∀ x ∈ (G.erase P).map Fin.val, x ∈ l.eraseDups := by
+    intro x hx
+    obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
+    obtain ⟨hne, hq⟩ := (hnd.mem_erase_iff).mp hq
+    exact List.mem_eraseDups.mpr (hmem q hq hne)
+  have := VsrTla.length_le_of_nodup_subset hnd' (VsrTla.nodup_eraseDups l) hsub
+  rw [List.length_map, List.length_erase_of_mem hP] at this
+  show c.f ≤ card l
+  unfold card
+  omega
+
 /-- After `T` views stay below a bound, a view led by `G`. -/
-theorem Run.bounded (h : Run G σ T) (hlen : G.length = c.f + 1) :
+theorem Run.bounded (h : Run G σ T) (hlen : c.f + 1 ≤ G.length) :
     ∃ B, primary c B ∈ G ∧ ∀ i, T ≤ i → Bounded G B (σ i) := by
   obtain ⟨g, hg⟩ := exists_mem_of_length hlen
   let B₀ := max ((G.map fun q => ((σ T).procs q).viewNum).foldl max 0)
@@ -403,8 +434,10 @@ theorem Run.bounded (h : Run G σ T) (hlen : G.length = c.f + 1) :
     induction d with
     | zero => exact hbase
     | succ d ih =>
-      rcases h.after (T + d) (by omega) with he | ⟨p, hp, hst⟩
+      rcases h.after (T + d) (by omega) with he | ⟨p, hre⟩ | ⟨p, hp, hst⟩
       · rw [← Nat.add_assoc, he]
+        exact ih
+      · rw [← Nat.add_assoc, restart_eq hre]
         exact ih
       · rw [← Nat.add_assoc]
         exact bounded_step (h.reachable _) ih (hPB ▸ hg) hp hst
@@ -413,7 +446,7 @@ theorem Run.bounded (h : Run G σ T) (hlen : G.length = c.f + 1) :
   rwa [Nat.add_sub_cancel' hi] at this
 
 /-- After `T`, the views of `G` settle. -/
-theorem Run.views_settle (h : Run G σ T) (hlen : G.length = c.f + 1) :
+theorem Run.views_settle (h : Run G σ T) (hlen : c.f + 1 ≤ G.length) :
     ∃ T₁, T ≤ T₁ ∧ ∀ q ∈ G, ∀ i, T₁ ≤ i → ((σ i).procs q).viewNum = ((σ T₁).procs q).viewNum := by
   obtain ⟨B, _, hB⟩ := h.bounded hlen
   obtain ⟨J, hJ, hall⟩ := eventually_all G (T := T)
@@ -451,7 +484,7 @@ theorem status_cases {VL : Nat → List Cmd} {s : Sys c Cmd} (hinv : Inv s VL) (
   · exact absurd h this
 
 /-- **2.** The settled views are one view, led by `G`. -/
-theorem Run.one_view (h : Run G σ T) (hf : Fair G σ) (hlen : G.length = c.f + 1) :
+theorem Run.one_view (h : Run G σ T) (hf : Fair G σ) (hlen : c.f + 1 ≤ G.length) :
     ∃ T₁ M, T ≤ T₁ ∧ primary c M ∈ G ∧ ∀ q ∈ G, ∀ i, T₁ ≤ i → ((σ i).procs q).viewNum = M := by
   obtain ⟨T₁, hT₁, hset⟩ := h.views_settle hlen
   have hne : G ≠ [] := by
@@ -569,7 +602,7 @@ theorem Run.normal_forever (h : Run G σ T) {q : Replica c} {T₁ M : Nat}
 
 /-- **3.** The settled view starts, and every replica of `G` becomes normal in it. -/
 theorem Run.all_normal (h : Run G σ T) (hf : Fair G σ) (hnd : G.Nodup)
-    (hlen : G.length = c.f + 1) {T₁ M : Nat} (hPM : primary c M ∈ G)
+    (hlen : c.f + 1 ≤ G.length) {T₁ M : Nat} (hPM : primary c M ∈ G)
     (hconst : ∀ q ∈ G, ∀ i, T₁ ≤ i → ((σ i).procs q).viewNum = M) :
     ∃ T₃, T₁ ≤ T₃ ∧ ∀ q ∈ G, ∀ i, T₃ ≤ i → ((σ i).procs q).status = .normal := by
   have hne : G ≠ [] := by
@@ -616,7 +649,7 @@ theorem Run.all_normal (h : Run G σ T) (hf : Fair G σ) (hnd : G.Nodup)
       refine wf_contra (hf.dvc q hq) (i := T₁) (fun j hj => ?_) (fun j hj hA => ?_)
       · refine ⟨doDVC (σ j) q, hvc q hq j hj, hds j hj, ?_, rfl, rfl⟩
         rw [hconst q hq j hj]
-        apply card_ge_of_others hnd hlen hq
+        apply card_ge_of_others' hnd hlen hq
         intro r hr hrq
         have hrq' : r.val ≠ q.val := fun e => hrq (Fin.ext e)
         exact List.mem_filterMap.mpr ⟨_, hsvc r hr j hj, by simp [svcFrom, hrq']⟩
@@ -652,7 +685,7 @@ theorem Run.all_normal (h : Run G σ T) (hf : Fair G σ) (hnd : G.Nodup)
         simp [dvcOf, isDoViewChangeFor, hvP]
       · rw [hsenders]
         exact VsrTla.nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)
-      · simp [Q, hlen]
+      · simpa [Q] using hlen
       · rw [hsenders]
         exact List.mem_map_of_mem hPM
       · rw [hvP]
@@ -811,7 +844,7 @@ theorem Settled.catchup (hs : Settled G σ T₃ M) (h : Run G σ T) (hf : Fair G
 
 /-- The primary commits what it holds, on its backups' PREPARE-OKs (§5.4). -/
 theorem Settled.primary_commits (hs : Settled G σ T₃ M) (h : Run G σ T) (hf : Fair G σ)
-    (hnd : G.Nodup) (hlen : G.length = c.f + 1)
+    (hnd : G.Nodup) (hlen : c.f + 1 ≤ G.length)
     {t n : Nat} (ht : T₃ ≤ t) (hn : n ≤ ((σ t).procs (primary c M)).log.length) :
     ∃ j, t ≤ j ∧ ∀ i, j ≤ i → n ≤ ((σ i).procs (primary c M)).commitNum := by
   let P := primary c M
@@ -839,7 +872,7 @@ theorem Settled.primary_commits (hs : Settled G σ T₃ M) (h : Run G σ T) (hf 
       refine ⟨doSetCommit (σ j) P n, hs.normal P hs.lead j hjT, hs.isPrimary hjT, n,
         by rw [hcom j hj]; exact hc₀, hlogs P hs.lead j hjJ, ?_, rfl, rfl⟩
       rw [hs.view P hs.lead j hjT]
-      apply card_ge_of_others hnd hlen hs.lead
+      apply card_ge_of_others' hnd hlen hs.lead
       intro b hb hbP
       have hbn := hlogs b hb j hjJ
       have hne : b.val ≠ P.val := fun e => hbP (Fin.ext e)
@@ -864,7 +897,7 @@ theorem Settled.primary_commits (hs : Settled G σ T₃ M) (h : Run G σ T) (hf 
 
 /-- The backups apply the primary's COMMIT (§5.5, §5.6). -/
 theorem Settled.all_commit (hs : Settled G σ T₃ M) (h : Run G σ T) (hf : Fair G σ)
-    (hnd : G.Nodup) (hlen : G.length = c.f + 1)
+    (hnd : G.Nodup) (hlen : c.f + 1 ≤ G.length)
     {t n : Nat} (ht : T₃ ≤ t) (hn : n ≤ ((σ t).procs (primary c M)).log.length) :
     ∃ j, ∀ q ∈ G, n ≤ ((σ j).procs q).commitNum := by
   let P := primary c M
@@ -924,13 +957,14 @@ end commit
 /-! ## The theorem -/
 
 /--
-**Liveness (L1, L2).** In a behaviour where, from some time on, only `f + 1`
-replicas `G` act, without restarts, with accurate timers and weak fairness,
+**Liveness (L1, L2, L3).** In a behaviour where, from some time on, only
+the replicas of `G`, at least `f + 1` of them, act (restarts aside), with
+accurate timers and weak fairness,
 eventually a view `V` led by `G` has all of `G` normal in it for good, and
 every operation its primary holds is eventually committed at all of `G`.
 -/
 theorem eventually_commits {G : List (Replica c)} {σ : Nat → Sys c Cmd} {T : Nat}
-    (hnd : G.Nodup) (hlen : G.length = c.f + 1) (h : Run G σ T) (hf : Fair G σ) :
+    (hnd : G.Nodup) (hlen : c.f + 1 ≤ G.length) (h : Run G σ T) (hf : Fair G σ) :
     ∃ V T', primary c V ∈ G ∧
       (∀ i, T' ≤ i → ∀ q ∈ G, ((σ i).procs q).viewNum = V ∧ ((σ i).procs q).status = .normal) ∧
       ∀ t n, T' ≤ t → n ≤ ((σ t).procs (primary c V)).log.length →
