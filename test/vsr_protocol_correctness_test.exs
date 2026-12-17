@@ -211,22 +211,34 @@ defmodule VsrProtocolCorrectnessTest do
 
   describe "Committed operations after view changes" do
     test "apply_committed_operations is called after StartView processing", %{replica: replica} do
+      # A START-VIEW comes from another replica (§6.4), so this replica is a
+      # backup in a three-replica group. Its peers never receive anything: the
+      # START-VIEW commits its whole log, so no PREPARE-OK is sent.
+      GenServer.stop(replica)
+      unique_id = System.unique_integer([:positive])
+
+      {:ok, replica} =
+        Vsr.ListKv.start_link(
+          node_id: :"z_#{unique_id}",
+          cluster_size: 3,
+          replicas: [:"a_#{unique_id}", :"b_#{unique_id}"],
+          primary_inactivity_timeout: :infinity
+        )
+
       state = VsrServer.dump(replica)
-      initial_commit_number = state.commit_number
-      initial_inner_state = state.inner
 
       # Create a fake log with uncommitted operations
       fake_log = [
         %LogEntry{
           view: state.view_number,
           op_number: 1,
-          operation: {:test_op, "data1"},
+          operation: {:write, "key1", "data1"},
           sender_id: self()
         },
         %LogEntry{
           view: state.view_number,
           op_number: 2,
-          operation: {:test_op, "data2"},
+          operation: {:write, "key2", "data2"},
           sender_id: self()
         }
       ]
@@ -243,19 +255,13 @@ defmodule VsrProtocolCorrectnessTest do
       # Send the StartView message
       send(replica, {:"$vsr", start_view})
 
-      # Wait for processing
-      :timer.sleep(100)
-
-      # Verify that commit_number was updated and operations were applied
+      # dump/1 is a call, so it is answered after the START-VIEW is handled
       new_state = VsrServer.dump(replica)
       assert new_state.commit_number == 2
       assert new_state.view_number == state.view_number + 1
 
-      # The inner state should have been updated by applying operations
-      # (In a real implementation, this would call handle_commit on the state machine)
-      # In single-node setup, operations may already be committed, so check both conditions
-      assert new_state.inner != initial_inner_state || initial_commit_number >= 2 ||
-               new_state.commit_number > initial_commit_number
+      # Both operations were executed
+      assert new_state.inner.data == %{"key1" => "data1", "key2" => "data2"}
     end
 
     test "primary applies committed operations after view change", %{replica: replica} do
@@ -283,7 +289,7 @@ defmodule VsrProtocolCorrectnessTest do
           view: 0,
           op_number: 1,
           operation: {:test_op, "committed_data"},
-          sender_id: self()
+          sender_id: {self(), make_ref()}
         }
       ]
 
@@ -296,7 +302,8 @@ defmodule VsrProtocolCorrectnessTest do
         op_number: 1,
         # This operation is committed
         commit_number: 1,
-        from: :replica_sender
+        # With f = 0 the quorum is the primary's own DO-VIEW-CHANGE.
+        from: node_id
       }
 
       # Send the DO-VIEW-CHANGE message

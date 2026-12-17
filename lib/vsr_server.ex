@@ -1092,8 +1092,9 @@ defmodule VsrServer do
       {:noreply, state}
     else
       cond do
+        # §5.2: only a normal primary processes requests; the request is
+        # dropped, and the client re-sends it.
         state.status != :normal ->
-          maybe_send_reply({:error, :not_primary}, from, state)
           {:noreply, state}
 
         not quorum?(state) ->
@@ -1674,7 +1675,7 @@ defmodule VsrServer do
     if is_primary_for_view and do_view_change.view == state.view_number and
          state.status == :view_change do
       # Collect DO-VIEW-CHANGE messages - we need majority before proceeding
-      do_view_change_key = "do_view_change_#{do_view_change.view}"
+      do_view_change_key = {:do_view_change, do_view_change.view}
       existing_messages = Map.get(state.view_change_votes, do_view_change_key, [])
 
       # Add this message if not already received from this replica
@@ -1693,18 +1694,11 @@ defmodule VsrServer do
       # Use cluster_size for quorum calculation, not connected replicas
       cluster_size = state.cluster_size
 
-      # Include self in quorum calculation: 1 (self) + received messages > N/2
-      if 1 + length(updated_messages) > div(cluster_size, 2) do
-        # VSR log selection: find the message with highest (last_normal_view, op_number)
-        # Include primary's own state as a candidate
-        primary_candidate = %{
-          last_normal_view: state.last_normal_view,
-          op_number: state.op_number,
-          commit_number: state.commit_number,
-          log: get_all_log_entries(state)
-        }
-
-        # Find the best candidate from all DO-VIEW-CHANGE messages
+      # f + 1 DO-VIEW-CHANGEs from different replicas, the primary's own among
+      # them (it sends its own to itself, so it is counted once).
+      if length(updated_messages) > div(cluster_size, 2) and
+           Enum.any?(updated_messages, &(&1.from == state.node_id)) do
+        # VSR log selection: the message with the highest (last_normal_view, op_number)
         best_candidate =
           updated_messages
           |> Enum.map(fn msg ->
@@ -1715,7 +1709,6 @@ defmodule VsrServer do
               log: msg.log
             }
           end)
-          |> then(fn candidates -> [primary_candidate | candidates] end)
           |> Enum.max_by(fn candidate ->
             {candidate.last_normal_view, candidate.op_number}
           end)
@@ -1724,19 +1717,20 @@ defmodule VsrServer do
         max_commit_number =
           updated_messages
           |> Enum.map(& &1.commit_number)
-          |> then(fn commits -> [state.commit_number | commits] end)
           |> Enum.max()
 
         # Clear old ACK counts for the new view
         cleared_prepare_ok_count =
           clear_old_view_acks(new_state.prepare_ok_count, state.view_number)
 
+        # commit_number is advanced by apply_committed_operations, which
+        # executes the operations it newly commits.
         merged_state = %{
           new_state
-          | op_number: best_candidate.op_number,
-            commit_number: max_commit_number,
+          | op_number: length(best_candidate.log),
             # Primary transitions to normal
             status: :normal,
+            last_normal_view: state.view_number,
             prepare_ok_count: cleared_prepare_ok_count
         }
 
@@ -1744,7 +1738,7 @@ defmodule VsrServer do
         updated_state = replace_log(merged_state, best_candidate.log)
 
         # Apply any newly committed operations after view change
-        final_state = apply_committed_operations(updated_state, updated_state.commit_number)
+        final_state = apply_committed_operations(updated_state, max_commit_number)
 
         # Send START-VIEW to all replicas
         start_view_msg = %StartView{
@@ -1768,8 +1762,12 @@ defmodule VsrServer do
     end
   end
 
+  # §6.4: accepted only from another replica, for a later view, or for the
+  # current one while still in view-change.
   defp start_view_impl(%StartView{} = start_view, state) do
-    if start_view.view >= state.view_number do
+    if primary_for_view(start_view.view, state) != state.node_id and
+         (start_view.view > state.view_number or
+            (start_view.view == state.view_number and state.status == :view_change)) do
       # Emit telemetry for view change complete
       Telemetry.execute(
         [:view_change, :complete],
@@ -1785,12 +1783,14 @@ defmodule VsrServer do
       # Update state with new view information and clear old ACK counts
       cleared_prepare_ok_count = clear_old_view_acks(state.prepare_ok_count, start_view.view)
 
+      # commit_number is left for apply_committed_operations to advance: it
+      # never moves backwards (M2).
       new_state = %{
         state
         | view_number: start_view.view,
           status: :normal,
-          op_number: start_view.op_number,
-          commit_number: start_view.commit_number,
+          last_normal_view: start_view.view,
+          op_number: length(start_view.log),
           view_change_votes: %{},
           prepare_ok_count: cleared_prepare_ok_count
       }
@@ -1823,7 +1823,15 @@ defmodule VsrServer do
       # Apply any newly committed operations after view change
       final_state = apply_committed_operations(updated_state, start_view.commit_number)
 
-      # ViewChangeOk message removed - not part of standard VSR protocol
+      # Acknowledge the uncommitted suffix: one PREPARE-OK for the op-number
+      # covers every earlier operation (§5.4).
+      if final_state.commit_number < final_state.op_number do
+        send_to(final_state, primary_for_view(start_view.view, final_state), %PrepareOk{
+          view: start_view.view,
+          op_number: final_state.op_number,
+          replica: final_state.node_id
+        })
+      end
 
       # Reset primary inactivity timer since this node is now a follower
       timer_updated_state = reset_primary_inactivity_timer(final_state)

@@ -39,6 +39,8 @@ defmodule Vsr.Laws.Setup do
       dynamic &Vsr.LawKv.log_get_from/2
       dynamic &Vsr.LawKv.log_length/1
       dynamic &Vsr.LawKv.log_replace/2
+      dynamic &Vsr.LawKv.persist_state/2
+      dynamic &Vsr.LawKv.load_state/1
 
       # Only lists and maps are ever enumerated. Enumerating a MapSet through
       # Enum would make the modules Enum and MapSet depend on each other,

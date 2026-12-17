@@ -23,6 +23,7 @@ Line numbers refer to commit `33d3e0e` and are approximate (`~`).
 | **Missing** | The spec requires it; the code has nothing for it. |
 | **Substitution** | Allowed by §0.2. |
 | **Verified** | Holds, according to a passing Lynx law or test (named). |
+| **Fixed** | Was a fault, confirmed by a Lynx counterexample, and corrected. The law that found it now passes (named). |
 
 Every fault has an identifier `F<n>`. §11 lists them all.
 
@@ -65,7 +66,7 @@ how a replica responds to a protocol message.
 | Log entries with viewstamp | Conforms | `Vsr.LogEntry` records `view` and `op_number`. It stores the client's `from` (`sender_id`) rather than the REQUEST with `c, s`. |
 | `prepare_oks` as sets of replicas | **Fault (suspected)** | `prepare_ok_count` is a counter (F2). |
 | `start_view_changes` as sets of replicas | Conforms | `view_change_votes[v]` is a list deduplicated by sender. |
-| `do_view_changes` one per sender | **Fault (suspected)** | Deduplicated by sender, but the primary counts itself twice (F1). |
+| `do_view_changes` one per sender | **Fixed** | Deduplicated by sender; the primary's own is counted once (F1). |
 | Invariants I1–I6 (§3.1) | Unverified | Lynx targets. |
 
 ## 4. Messages
@@ -100,7 +101,7 @@ how a replica responds to a protocol message.
 | Re-send the reply for an executed request | Conforms | ~1030. |
 | Drop a duplicate of an unexecuted request | **Fault (deviation)** | Added to a waiter list (~1040) (F14). |
 | Every request has `c, s` | **Fault (deviation)** | Requests without them skip the client table (~1052) (F15). |
-| No reply unless processed | **Fault (deviation)** | Replies `{:error, :not_primary}` / `{:error, :no_quorum}` (~1012, ~1016) (F16). |
+| No reply unless processed | **Fault (deviation)** | A primary not `normal` now drops the request (F16, fixed). `{:error, :no_quorum}` remains for a `replicas` list shorter than a majority of `cluster_size`, a misconfiguration (F16). |
 | Append, update client table, send PREPARE | Conforms | `process_new_client_request`. |
 
 ### 5.3 PREPARE
@@ -160,18 +161,21 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| `f + 1` distinct senders, the primary counted once | **Fault (suspected)** | Its own DO-VIEW-CHANGE (~1511, ~1567) is stored and also counted as `1 +` (~1615). With `n = 3` it starts the view from its own log alone (F1). |
-| Choose the log by largest `(v', n)`, adopt it whole | Conforms | `Enum.max_by` (~1637). |
+| `f + 1` distinct senders, the primary counted once | **Fixed** | Its own DO-VIEW-CHANGE was stored and also counted as `1 +`, so with `n = 3` it started the view from its own log alone and lost an operation committed and answered in view 0. Now it waits for `f + 1` stored messages, its own among them (F1; `laws/view_change_test.exs`). |
+| Choose the log by largest `(v', n)`, adopt it whole | Conforms | From the DO-VIEW-CHANGE messages only, no longer also from the primary's current state. |
 | `commit_number :=` max `k` | Conforms | |
+| `last_normal_view := v` | **Fixed** | Was left at the old view (F26). |
 | Rebuild `client_table` | **Missing** | F8. |
-| Execute committed ops, send replies | Conforms | |
+| Execute committed ops, send replies | **Fixed** | `commit_number` was set before `apply_committed_operations/2`, which then executed nothing (F26; `laws/view_change_test.exs`). |
 
 ### 6.4 START-VIEW
 
 | Rule | Status | Notes |
 |---|---|---|
-| Accept only `w > view_number`, or `=` while `view-change` | **Fault (suspected)** | Accepts `>=` in any status (~1690) (F3). |
-| Send PREPARE-OK for uncommitted ops | **Missing** | F9. |
+| Accept only `w > view_number`, or `=` while `view-change` | **Fixed** | Accepted `>=` in any status, from any sender (F3). Now also only for a view the replica does not lead. |
+| `commit_number :=` max of its own and `k`; execute | **Fixed** | Was overwritten by `k`, backwards in `laws/view_change_test.exs` (an old primary that had executed op 1 accepted `k = 0`), and the newly committed operations were not executed (F3, F26). |
+| `last_normal_view := w`, `op_number :=` length of the log | **Fixed** | `last_normal_view` was not set; `op_number` came from the message (F26). |
+| Send PREPARE-OK for uncommitted ops | **Fixed** | One PREPARE-OK for the new op-number, which covers the earlier ones (§5.4) (F9). |
 | Update `client_table` | **Missing** | F8. |
 
 ### 6.5 Client table across a view change
@@ -215,6 +219,14 @@ how a replica responds to a protocol message.
 Nothing in this section has been verified yet. The plan is to state each
 property as a Lynx `server_law` and record the law here once it passes.
 
+Bounded laws in `laws/` (run with `MIX_ENV=lynx mix test`) currently pass.
+They check I1–I5 at every step, and S1, S5 and S7 at the end of every run.
+Each run is three replicas and one client taking two turns, where a turn is a
+write, a read, or (in `view_change_test.exs`) firing a backup's view-change
+timer. That is exhaustive over interleavings within that bound only, so no
+row below is marked verified on their account. `view_change_test.exs` found
+F1, F3 and F26.
+
 | Property | Status | At risk from |
 |---|---|---|
 | I1–I6 | Unverified | F7 (I2, I3) |
@@ -245,22 +257,22 @@ property as a Lynx `server_law` and record the law here once it passes.
 
 | ID | Kind | Spec § | Summary |
 |---|---|---|---|
-| F1 | suspected | 6.3 | New primary counts its own DO-VIEW-CHANGE twice; with `n = 3` can start a view from its own log alone and lose committed operations. |
+| F1 | fixed | 6.3 | New primary counts its own DO-VIEW-CHANGE twice; with `n = 3` can start a view from its own log alone and lose committed operations. |
 | F2 | suspected | 5.4 | PREPARE-OKs counted, not deduplicated by sender; duplicates can fake a quorum (`n >= 5`). |
-| F3 | suspected | 6.4 | Late or duplicate START-VIEW accepted while `normal`; can truncate the log and move `commit_number` backwards. |
+| F3 | fixed | 6.4 | Late or duplicate START-VIEW accepted while `normal`; can truncate the log and move `commit_number` backwards. |
 | F4 | suspected | 6.1 | `last_normal_view` overwritten while already in `view-change`. |
 | F5 | suspected | 5.1 | Higher-view PREPARE adopted without state transfer. |
 | F6 | suspected | 5.3 | Conflicting log entry overwritten in place during normal operation. |
 | F7 | suspected | 5.5 | `commit_number` advanced past missing entries, which are never executed. |
 | F8 | missing | 5.3, 6.5 | Backups keep no client table, so it is lost in a view change. |
-| F9 | missing | 6.4 | No PREPARE-OK for uncommitted entries after START-VIEW. |
+| F9 | fixed | 6.4 | No PREPARE-OK for uncommitted entries after START-VIEW. |
 | F10 | suspected | 7 | GET-STATE answered in any status; NEW-STATE can move state backwards. |
 | F11 | missing | 8 | No recovery protocol, and durability covers only the log. |
 | F12 | suspected | 5.1 | PREPARE and COMMIT processed regardless of status. |
 | F13 | deviation | 5.2 | Backups forward client requests. |
 | F14 | deviation | 5.2 | Waiter list for duplicate in-flight requests. |
 | F15 | deviation | 5.2 | Requests without client id or request number accepted. |
-| F16 | deviation | 5.2 | Error replies (`:not_primary`, `:no_quorum`). |
+| F16 | deviation | 5.2 | Error replies. `:not_primary` removed; `:no_quorum` remains for a misconfigured `replicas` list. |
 | F17 | deviation | 4, 5.4 | REPLY lacks view-number and request number. |
 | F18 | deviation | 5.6 | Separate Heartbeat message instead of COMMIT. |
 | F19 | deviation | 7 | NEW-STATE carries an application snapshot. |
@@ -270,3 +282,4 @@ property as a Lynx `server_law` and record the law here once it passes.
 | F23 | missing | 5.3, 7 | No state transfer for gaps in the current view. |
 | F24 | missing | 5.3 | Backup ignores the commit-number in PREPARE. |
 | F25 | missing | 6.1, 6.3 | Higher-view DO-VIEW-CHANGE does not start a view change. |
+| F26 | fixed | 6.3, 6.4 | After a view change, committed operations were not executed, `last_normal_view` was not set, and `op_number` came from the message rather than the log. |

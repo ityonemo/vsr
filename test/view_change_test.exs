@@ -16,6 +16,7 @@ defmodule ViewChangeTest do
   alias Vsr.Message.DoViewChange
   alias Vsr.Message.StartView
   alias TelemetryHelper
+  alias Vsr.LogEntry
 
   setup do
     unique_id = System.unique_integer([:positive])
@@ -225,7 +226,7 @@ defmodule ViewChangeTest do
       state = VsrServer.dump(replica1)
 
       if is_replica1_primary_for_view1 do
-        assert Map.has_key?(state.view_change_votes, "do_view_change_1")
+        assert Map.has_key?(state.view_change_votes, {:do_view_change, 1})
       else
         # If not primary, DoViewChange should be ignored, test should still pass
         # Just verify no crash occurred
@@ -308,24 +309,31 @@ defmodule ViewChangeTest do
       # Send StartView message
       telemetry_ref = TelemetryHelper.expect([:view_change, :complete])
 
-      start_view_msg = %StartView{
-        view: 2,
-        # Empty log for test
-        log: [],
-        op_number: 5,
-        commit_number: 3
-      }
+      # View 2 is led by node3, so replica1 installs it as a backup (§6.4).
+      log =
+        for op_number <- 1..5 do
+          %LogEntry{
+            view: 0,
+            op_number: op_number,
+            operation: {:write, "k#{op_number}", op_number},
+            sender_id: nil
+          }
+        end
+
+      start_view_msg = %StartView{view: 2, log: log, op_number: 5, commit_number: 3}
 
       VsrServer.vsr_send(replica1, start_view_msg)
       TelemetryHelper.wait_for(telemetry_ref)
 
-      # Check state was updated
+      # The log is installed, and the committed prefix executed.
       updated_state = VsrServer.dump(replica1)
       assert updated_state.view_number == 2
       assert updated_state.status == :normal
+      assert updated_state.last_normal_view == 2
       assert updated_state.op_number == 5
       assert updated_state.commit_number == 3
       assert updated_state.view_change_votes == %{}
+      assert updated_state.inner.data == %{"k1" => 1, "k2" => 2, "k3" => 3}
 
       TelemetryHelper.detach(telemetry_ref)
     end
@@ -333,21 +341,33 @@ defmodule ViewChangeTest do
     test "ignores StartView with lower view number", %{
       replicas: [replica1 | _]
     } do
-      # First advance to view 3
+      entry = fn op_number ->
+        %LogEntry{
+          view: 0,
+          op_number: op_number,
+          operation: {:write, "k", op_number},
+          sender_id: nil
+        }
+      end
+
+      # First advance to view 4 (led by node2)
       telemetry_ref = TelemetryHelper.expect([:view_change, :complete])
-      start_view_msg1 = %StartView{view: 3, log: [], op_number: 1, commit_number: 1}
+      start_view_msg1 = %StartView{view: 4, log: [entry.(1)], op_number: 1, commit_number: 1}
       VsrServer.vsr_send(replica1, start_view_msg1)
       TelemetryHelper.wait_for(telemetry_ref)
 
-      # Try to go back to view 2
-      start_view_msg2 = %StartView{view: 2, log: [], op_number: 2, commit_number: 2}
-      VsrServer.vsr_send(replica1, start_view_msg2)
-      # Small wait to ensure message was processed (even though it should be ignored)
-      Process.sleep(10)
+      # Try to go back to view 2 (led by node3)
+      start_view_msg2 = %StartView{
+        view: 2,
+        log: [entry.(1), entry.(2)],
+        op_number: 2,
+        commit_number: 2
+      }
 
-      # Should still be at view 3
+      VsrServer.vsr_send(replica1, start_view_msg2)
+      # dump/1 is a call, so it is answered after the StartView is handled
       state = VsrServer.dump(replica1)
-      assert state.view_number == 3
+      assert state.view_number == 4
       # Should not have changed
       assert state.op_number == 1
 
@@ -461,8 +481,7 @@ defmodule ViewChangeTest do
 
       start_view_msg = %StartView{
         view: 1,
-        # In real scenario, this would preserve the log
-        log: [],
+        log: state_before.log,
         op_number: op_number_before,
         commit_number: commit_number_before
       }
