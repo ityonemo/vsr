@@ -72,7 +72,7 @@ result = VsrKv.get(replica, "key")  # Returns "value"
 mix test
 ```
 
-**Test Status**: 106/106 tests passing
+**Test Status**: 113/113 tests passing
 
 ### Jepsen Maelstrom Testing
 
@@ -137,6 +137,82 @@ After a test run, check:
 - All operations must satisfy linearizability
 - Minimal network timeouts (some expected during partitions)
 - No crashes or protocol violations
+
+## What is proved in Lean
+
+The protocol and the code are checked against Viewstamped Replication
+Revisited (Liskov & Cowling, MIT-CSAIL-TR-2012-021). `SPECIFICATION.md`
+distills the paper; section numbers below are its own.
+
+### The protocol: `lean/Vrr`
+
+A Lean model of the paper: normal operation (§5), view change (§6), state
+transfer (§7) and recovery (§8), for `n = 2f + 1` replicas. The network is
+every message ever sent: a step may take any of them, any number of times,
+in any order, so it loses, delays, duplicates and reorders messages. Clients
+and the client table are not modelled; a request is a value the primary
+accepts once.
+
+- **Safety** (`Vrr/Safety.lean`), for every reachable state, with replicas
+  crashing and restarting from disk: S1 agreement (no two replicas commit
+  different operations at the same op-number), S2 survival (an operation
+  committed in a view is in the log of every later view), S3 quorum, S4 one
+  history per view, well-formed logs, and monotone commit-numbers.
+- **The paper's recovery is unsafe** (`Vrr/Counterexample.lean`): with three
+  replicas, the paper's diskless recovery (VRR §4.3) can lose a committed
+  operation. The trace takes eleven steps, each one allowed by the paper,
+  with no more than `f` replicas recovering at once. The model and the code
+  restart from disk instead (§8, correction).
+- **No reachable state is stuck** (`Vrr/Liveness.lean`): from any reachable
+  state, any `f + 1` replicas can, on their own, reach a view whose primary
+  is among them and commit any new request.
+- **Liveness over time** (`Vrr/Temporal.lean`, `Vrr/Fairness.lean`): under
+  partial synchrony (from some time on, a set `G` of at least `f + 1`
+  replicas acts, timers are accurate, and steps are weakly fair), eventually
+  `G` settles in one view whose primary is in `G`, and every operation that
+  primary holds is committed at every replica of `G`. Behaviours meeting
+  these assumptions exist from every reachable state, so the result is not
+  vacuous.
+
+`lean/VsrTla` is a Lean port of an independent TLA+ specification of the
+same paper ([pkj415/ViewStamped-Replication-TLA](https://github.com/pkj415/ViewStamped-Replication-TLA)).
+For behaviours without failures it proves `Safety`, `NeverForks` and
+`Refines` (the committed ordering only grows).
+
+Build both with `lake build` in `lean/`.
+
+### The code: `laws/`
+
+The laws use [Lynx](https://hex.pm/packages/lynx) and run with
+`MIX_ENV=lynx mix test`. There are two kinds:
+
+- **Proved for all inputs** (`laws/replica_counters_test.exs`). Lynx
+  translates `Vsr.Replica` (the pure protocol core) into Lean, and Lean's
+  kernel checks the proofs in `laws/replica_counters/postlude/`. The law
+  `step_keeps_counters` covers any replica state and any event that
+  `well_formed?/2` accepts. A step either crashes or returns a replica whose
+  `op_number` is the length of its log and whose `commit_number` is between
+  zero and `op_number` (I1 and I2 of §3.1). There is no bound on the run.
+
+  The precondition takes two facts from the protocol, both consequences of
+  S2, which is proved of `Vrr`: the DO-VIEW-CHANGE messages a replica holds
+  agree with each other, and a START-VIEW's log covers what the replica has
+  committed. A second law, `get_request_number_keeps_counters`, proves the
+  same for GET-REQUEST-NUMBER with only consistent counters assumed.
+- **Checked against the model** (the other law files). Real `VsrServer`
+  replicas run under `Vsr.Laws.RefinedServer`, which checks after every
+  callback that what the replica did is a sequence of steps of `Vrr`. Lynx
+  explores the interleavings of client requests, protocol messages and
+  injected faults up to a bound on turns:
+  - normal operation with one and three replicas;
+  - view changes;
+  - restarts from disk;
+  - crashes and partitions of any set of replicas;
+  - a network that loses, duplicates and reorders messages;
+  - client recovery.
+
+  These laws check that the code refines the model. Because the model's
+  safety is proved, the code inherits that safety on every run explored.
 
 ## Architecture
 
