@@ -155,7 +155,7 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Send DO-VIEW-CHANGE after `f` others, once per view | Conforms | The replica's own vote arrives by sending to itself (~1777). The quorum is `> div(n, 2)` including itself. |
+| Send DO-VIEW-CHANGE after `f` others, once per view | **Fixed** | The quorum was `f + 1` votes, and only a replica whose timer fired sends its own vote to itself. A replica that joined on another's START-VIEW-CHANGE therefore needed `f + 1` others, so with `n = 3` and the primary down the view change stalled. Now `maybe_send_do_view_change/1` counts `f` others, and records the send so it happens once per view (F27). |
 
 ### 6.3 DO-VIEW-CHANGE
 
@@ -283,3 +283,4 @@ F1, F3 and F26.
 | F24 | missing | 5.3 | Backup ignores the commit-number in PREPARE. |
 | F25 | missing | 6.1, 6.3 | Higher-view DO-VIEW-CHANGE does not start a view change. |
 | F26 | fixed | 6.3, 6.4 | After a view change, committed operations were not executed, `last_normal_view` was not set, and `op_number` came from the message rather than the log. |
+| F27 | fixed | 6.2 | A replica that joined a view change on another's START-VIEW-CHANGE did not count itself and needed `f + 1` others; with `n = 3` and the primary down the view change stalled. Found by isolating the unit tests from the live cluster. |

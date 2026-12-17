@@ -1566,33 +1566,7 @@ defmodule VsrServer do
         }
       )
 
-      # Check if we have enough votes to send DoViewChange
-      if vote_count > div(state.cluster_size, 2) and
-           length(existing_votes) <= div(state.cluster_size, 2) do
-        # Just reached quorum, send DO-VIEW-CHANGE to new primary
-        new_primary = primary_for_view(start_view_change.view, state)
-
-        do_view_change_msg = %DoViewChange{
-          view: start_view_change.view,
-          log: get_all_log_entries(state),
-          last_normal_view: state.last_normal_view,
-          op_number: state.op_number,
-          commit_number: state.commit_number,
-          from: state.node_id
-        }
-
-        # Emit telemetry for do_view_change sent
-        Telemetry.execute(
-          [:view_change, :do_view_change, :sent],
-          state,
-          %{count: 1},
-          %{
-            to: new_primary
-          }
-        )
-
-        send_to(new_state, new_primary, do_view_change_msg)
-      end
+      new_state = maybe_send_do_view_change(new_state)
 
       {:noreply, new_state}
 
@@ -1622,33 +1596,7 @@ defmodule VsrServer do
           }
         )
 
-        # Check if we just reached quorum
-        if vote_count > div(state.cluster_size, 2) and
-             length(existing_votes) <= div(state.cluster_size, 2) do
-          # Just reached quorum, send DO-VIEW-CHANGE to new primary
-          new_primary = primary_for_view(start_view_change.view, state)
-
-          do_view_change_msg = %DoViewChange{
-            view: start_view_change.view,
-            log: get_all_log_entries(state),
-            last_normal_view: state.last_normal_view,
-            op_number: state.op_number,
-            commit_number: state.commit_number,
-            from: state.node_id
-          }
-
-          # Emit telemetry for do_view_change sent
-          Telemetry.execute(
-            [:view_change, :do_view_change, :sent],
-            state,
-            %{count: 1},
-            %{
-              to: new_primary
-            }
-          )
-
-          send_to(new_state, new_primary, do_view_change_msg)
-        end
+        new_state = maybe_send_do_view_change(new_state)
 
         {:noreply, new_state}
 
@@ -1657,6 +1605,46 @@ defmodule VsrServer do
     end
   end
 
+
+  # §6.2: once START-VIEW-CHANGEs for the current view have come from f
+  # replicas other than this one, send DO-VIEW-CHANGE to its primary, once per
+  # view. A replica's own START-VIEW-CHANGE may be among the votes (the
+  # timeout path sends it to itself); it is not counted.
+  defp maybe_send_do_view_change(state) do
+    view = state.view_number
+    votes = Map.get(state.view_change_votes, view, [])
+    others = Enum.count(votes, &(&1 != state.node_id))
+    sent_key = {:do_view_change_sent, view}
+
+    if others >= div(state.cluster_size - 1, 2) and
+         not Map.has_key?(state.view_change_votes, sent_key) do
+      new_primary = primary_for_view(view, state)
+
+      do_view_change_msg = %DoViewChange{
+        view: view,
+        log: get_all_log_entries(state),
+        last_normal_view: state.last_normal_view,
+        op_number: state.op_number,
+        commit_number: state.commit_number,
+        from: state.node_id
+      }
+
+      Telemetry.execute(
+        [:view_change, :do_view_change, :sent],
+        state,
+        %{count: 1},
+        %{
+          to: new_primary
+        }
+      )
+
+      new_state = %{state | view_change_votes: Map.put(state.view_change_votes, sent_key, true)}
+      send_to(new_state, new_primary, do_view_change_msg)
+      new_state
+    else
+      state
+    end
+  end
 
   defp do_view_change_impl(%DoViewChange{} = do_view_change, state) do
     # Emit telemetry for do_view_change received

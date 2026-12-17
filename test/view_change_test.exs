@@ -174,32 +174,25 @@ defmodule ViewChangeTest do
       TelemetryHelper.detach(do_vc_ref)
     end
 
-    test "ignores duplicate StartViewChange from same replica", %{
-      replicas: [replica1 | _],
-      node_ids: [node1_id | _]
-    } do
-      # Put in view_change status
-      telemetry_ref = TelemetryHelper.expect([:state, :status_change])
-      start_view_change_msg = %StartViewChange{view: 1, replica: node1_id}
-      VsrServer.vsr_send(replica1, start_view_change_msg)
-      TelemetryHelper.wait_for(telemetry_ref, &(&1.new_status == :view_change))
+    test "ignores duplicate StartViewChange from same replica" do
+      # Isolated: v2 leads view 1, and no live peer can move the view change on
+      unique_id = System.unique_integer([:positive])
+      [node1_id, node2_id, node3_id] = for n <- 1..3, do: :"vd#{n}_#{unique_id}"
+      replica1 = isolated_replica(node1_id, [node2_id, node3_id])
 
-      # Send same StartViewChange again
-      telemetry_ref2 = TelemetryHelper.expect([:view_change, :vote_received])
-      VsrServer.vsr_send(replica1, start_view_change_msg)
-      TelemetryHelper.wait_for(telemetry_ref2)
+      start_view_change = %StartViewChange{view: 1, replica: node3_id}
+      VsrServer.vsr_send(replica1, start_view_change)
+      VsrServer.vsr_send(replica1, start_view_change)
 
-      # With new implementation, each replica broadcasts their own StartViewChange
-      # So we end up collecting votes from all replicas, not just the original sender
-      # The important thing is that duplicate StartViewChange from the SAME replica
-      # doesn't increase the vote count
+      # dump/1 is a call, so it is answered after both messages are handled
       state = VsrServer.dump(replica1)
-      votes = Map.get(state.view_change_votes, 1, [])
-      # Each replica's vote should only be counted once (no duplicates from same replica)
-      assert length(votes) == length(Enum.uniq(votes))
+      assert state.status == :view_change
+      # Votes received from others; the duplicate is recorded once
+      assert Map.fetch!(state.view_change_votes, 1) == [node3_id]
 
-      TelemetryHelper.detach(telemetry_ref)
-      TelemetryHelper.detach(telemetry_ref2)
+      # Exactly one DO-VIEW-CHANGE went to the primary of view 1
+      assert [%DoViewChange{view: 1, from: ^node1_id}] =
+               received_by(node2_id) |> Enum.filter(&match?(%DoViewChange{}, &1))
     end
   end
 
@@ -257,66 +250,36 @@ defmodule ViewChangeTest do
       TelemetryHelper.detach(telemetry_ref2)
     end
 
-    test "transitions to normal status after collecting majority DoViewChange messages", %{
-      replicas: [replica1 | _],
-      node_ids: [node1_id, node2_id, node3_id]
-    } do
-      # Check who should be primary for view 1
-      initial_state = VsrServer.dump(replica1)
-      all_replicas = [initial_state.node_id | MapSet.to_list(initial_state.replicas)]
-      sorted_replicas = Enum.sort(all_replicas)
-      primary_for_view1 = Enum.at(sorted_replicas, rem(1, length(sorted_replicas)))
-      is_replica1_primary_for_view1 = node1_id == primary_for_view1
+    test "transitions to normal status after collecting majority DoViewChange messages" do
+      # Isolated, with ids sorted so that this replica (vt2) leads view 1
+      unique_id = System.unique_integer([:positive])
+      [node1_id, node2_id, node3_id] = for n <- 1..3, do: :"vt#{n}_#{unique_id}"
+      replica = isolated_replica(node2_id, [node1_id, node3_id])
 
-      # Put replica1 in view_change status for view 1
-      telemetry_ref = TelemetryHelper.expect([:state, :status_change])
-      start_view_change_msg = %StartViewChange{view: 1, replica: node1_id}
-      VsrServer.vsr_send(replica1, start_view_change_msg)
-      TelemetryHelper.wait_for(telemetry_ref, &(&1.new_status == :view_change))
+      # A START-VIEW-CHANGE from vt1 moves it to view 1, and with its own
+      # vote it has f + 1, so it sends its DO-VIEW-CHANGE to itself
+      VsrServer.vsr_send(replica, %StartViewChange{view: 1, replica: node1_id})
+      state = VsrServer.dump(replica)
+      assert state.view_number == 1
 
-      # Verify replica1 transitioned to view_change status
-      state_after_start = VsrServer.dump(replica1)
-      assert state_after_start.status == :view_change
-      assert state_after_start.view_number == 1
+      # vt3's DO-VIEW-CHANGE makes f + 1 with its own
+      VsrServer.vsr_send(replica, %DoViewChange{
+        view: 1,
+        log: [],
+        last_normal_view: 0,
+        op_number: 0,
+        commit_number: 0,
+        from: node3_id
+      })
 
-      # Send multiple DoViewChange messages to reach majority (only if replica1 is primary for view 1)
-      if is_replica1_primary_for_view1 do
-        telemetry_ref2 = TelemetryHelper.expect([:view_change, :complete])
+      # It starts view 1: START-VIEW to both backups
+      assert_receive {:vsr, ^node1_id, %StartView{view: 1}}
+      assert_receive {:vsr, ^node3_id, %StartView{view: 1}}
 
-        do_view_change1 = %DoViewChange{
-          view: 1,
-          log: [],
-          last_normal_view: 0,
-          op_number: 0,
-          commit_number: 0,
-          from: node2_id
-        }
-
-        do_view_change2 = %DoViewChange{
-          view: 1,
-          log: [],
-          last_normal_view: 0,
-          op_number: 0,
-          commit_number: 0,
-          from: node3_id
-        }
-
-        VsrServer.vsr_send(replica1, do_view_change1)
-        VsrServer.vsr_send(replica1, do_view_change2)
-        TelemetryHelper.wait_for(telemetry_ref2)
-
-        # Should transition back to normal
-        state = VsrServer.dump(replica1)
-        assert state.status == :normal
-
-        TelemetryHelper.detach(telemetry_ref2)
-      else
-        # If replica1 is not primary for view 1, this test doesn't apply
-        # Just verify no crash occurred
-        assert true
-      end
-
-      TelemetryHelper.detach(telemetry_ref)
+      state = VsrServer.dump(replica)
+      assert state.status == :normal
+      assert state.view_number == 1
+      assert state.last_normal_view == 1
     end
   end
 
@@ -518,6 +481,52 @@ defmodule ViewChangeTest do
       TelemetryHelper.detach(telemetry_ref1)
       TelemetryHelper.detach(telemetry_ref2)
       TelemetryHelper.detach(telemetry_ref3)
+    end
+  end
+
+  # A replica whose peers are sinks forwarding every VSR message to the test
+  # as `{:vsr, peer_id, message}`, so nothing but the test drives it.
+  defp isolated_replica(node_id, peer_ids) do
+    test_pid = self()
+
+    for peer_id <- peer_ids do
+      sink = spawn_link(fn -> forward_vsr(peer_id, test_pid) end)
+      Process.register(sink, peer_id)
+    end
+
+    start_supervised!(
+      {Vsr.ListKv,
+       node_id: node_id,
+       cluster_size: 3,
+       replicas: peer_ids,
+       heartbeat_interval: 5000,
+       primary_inactivity_timeout: 10000,
+       name: node_id},
+      id: node_id
+    )
+  end
+
+  defp forward_vsr(peer_id, test_pid) do
+    receive do
+      {:"$vsr", message} -> send(test_pid, {:vsr, peer_id, message})
+      {:flush, ref} -> send(test_pid, {:flushed, ref})
+    end
+
+    forward_vsr(peer_id, test_pid)
+  end
+
+  # The VSR messages the peer's sink has forwarded so far. A marker sent
+  # through the sink after the replica's last reply arrives after them.
+  defp received_by(peer_id) do
+    ref = make_ref()
+    send(peer_id, {:flush, ref})
+    collect_received(peer_id, ref, [])
+  end
+
+  defp collect_received(peer_id, ref, messages) do
+    receive do
+      {:vsr, ^peer_id, message} -> collect_received(peer_id, ref, [message | messages])
+      {:flushed, ^ref} -> Enum.reverse(messages)
     end
   end
 end
