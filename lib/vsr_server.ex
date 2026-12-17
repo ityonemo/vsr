@@ -953,7 +953,12 @@ defmodule VsrServer do
   """
   def set_log(server, log), do: GenServer.cast(server, {:"$vsr_set_log", log})
 
-  def set_log_impl(log, state), do: {:noreply, start_timers(%{state | log: log})}
+  def set_log_impl(log, state) do
+    %{state | log: log}
+    |> restore_durable_state()
+    |> start_timers()
+    |> then(&{:noreply, &1})
+  end
 
   defp do_set_cluster(state, node_id, replicas, cluster_size) do
     # Create MapSet from replicas, excluding the current node_id

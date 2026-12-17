@@ -9,7 +9,7 @@ NEMESIS_TYPE=${2:-""}     # Optional nemesis type: partition, kill, pause, or co
 TIME_LIMIT=${3:-10}       # Default to 10 seconds if not specified
 
 echo "Cleaning DETS files..."
-rm -f n*_log.dets
+rm -f n*.dets
 
 echo "Compiling project..."
 MIX_ENV=maelstrom mix compile

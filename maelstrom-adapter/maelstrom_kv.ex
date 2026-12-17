@@ -5,7 +5,7 @@ defmodule MaelstromKv do
   This module combines the functionality of the old Maelstrom.Node and implements:
   - VSR consensus protocol for distributed consistency
   - Maelstrom JSON message protocol over STDIN/STDOUT
-  - DETS-based durable log storage
+  - DETS-based durable log storage, and durable replica state (SPECIFICATION.md §8)
   - Key-value operations (read, write, cas)
   """
 
@@ -23,6 +23,7 @@ defmodule MaelstromKv do
 
   defstruct [
     :from_table,
+    :state_table,
     dets_root: ".",
     data: %{},
     msg_id_counter: 0
@@ -30,6 +31,7 @@ defmodule MaelstromKv do
 
   @type state :: %__MODULE__{
           from_table: :ets.tid() | nil,
+          state_table: atom() | nil,
           data: %{term() => term()},
           msg_id_counter: non_neg_integer(),
           dets_root: Path.t()
@@ -131,10 +133,18 @@ defmodule MaelstromKv do
     table_name = String.to_atom("maelstrom_log_#{node_id}")
     dets_file = Path.join(state.dets_root, "#{node_id}.dets")
     {:ok, log} = :dets.open_file(table_name, file: String.to_charlist(dets_file))
+
+    # Open or create the DETS table for the durable replica state (§8)
+    state_table_name = String.to_atom("maelstrom_state_#{node_id}")
+    state_file = Path.join(state.dets_root, "#{node_id}_state.dets")
+
+    {:ok, state_table} =
+      :dets.open_file(state_table_name, file: String.to_charlist(state_file))
+
+    # The log is set after the state table, so that VsrServer can restore from it
     VsrServer.set_log(self(), log)
 
-    # Return state unchanged - node info handled at protocol level
-    {:reply, :ok, state}
+    {:reply, :ok, %{state | state_table: state_table}}
   end
 
   defp do_echo(%{msg_id: msg_id} = echo, _from, state) do
@@ -212,6 +222,30 @@ defmodule MaelstromKv do
   def set_state(state, data), do: %{state | data: data}
 
   # Required log callback implementations for DETS storage
+  # Durable replica state (SPECIFICATION.md §8). Without a state table (a node
+  # set up directly, not through an init message) nothing is durable.
+  def persist_state(_durable_state, %{state_table: nil}), do: :ok
+
+  def persist_state(durable_state, %{state_table: state_table}) do
+    case :dets.lookup(state_table, :durable) do
+      [{:durable, ^durable_state}] ->
+        :ok
+
+      _ ->
+        :ok = :dets.insert(state_table, {:durable, durable_state})
+        :ok = :dets.sync(state_table)
+    end
+  end
+
+  def load_state(%{state_table: nil}), do: nil
+
+  def load_state(%{state_table: state_table}) do
+    case :dets.lookup(state_table, :durable) do
+      [{:durable, durable_state}] -> durable_state
+      [] -> nil
+    end
+  end
+
   def log_append(log, entry) do
     table_name = log
     :ok = :dets.insert(table_name, {entry.op_number, entry})
