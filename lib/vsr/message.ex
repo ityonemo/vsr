@@ -56,7 +56,7 @@ defmodule Vsr.Message do
 
   defmodule NewState do
     @moduledoc "NEW-STATE response containing replica state"
-    defstruct [:view, :log, :op_number, :commit_number, :state_machine_state, :leader_id]
+    defstruct [:view, :log, :op_number, :commit_number, :leader_id]
   end
 
   # Client Messages

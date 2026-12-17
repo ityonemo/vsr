@@ -11,6 +11,19 @@ defmodule Vsr.LawKv do
   install with `install_peers/2` before they send any request.
 
   The log is an in-memory list (CONFORMANCE.md §0.2, "Durability").
+
+  ## What the laws observe
+
+  The process dictionary keeps what a crash does not lose, and what the
+  refinement check (`Vsr.Laws.RefinedServer`) reads:
+
+    * `:law_outbox` — the messages sent during the current callback, as
+      `{to, message}`, which `send_vsr/3` records
+    * `:law_disk` — the state last written with `persist_state/2`, which
+      `load_state/1` reads back after a restart
+    * `:law_log` — the log, durable by substitution, which `init/1` starts
+      from after a restart
+    * `:law_peers` — the peer map, which is configuration
   """
 
   use VsrServer
@@ -58,10 +71,15 @@ defmodule Vsr.LawKv do
   # `Enum` would make the two modules depend on each other, which Lynx cannot
   # translate.
 
-  def init(_opts), do: {:ok, [], %__MODULE__{}}
+  def init(_opts) do
+    peers = Process.get(:law_peers, %{})
+    {:ok, Process.get(:law_log, []), %__MODULE__{peers: peers}}
+  end
 
-  def handle_call({:install_peers, peers}, _from, state),
-    do: {:reply, :ok, %{state | peers: peers}}
+  def handle_call({:install_peers, peers}, _from, state) do
+    Process.put(:law_peers, peers)
+    {:reply, :ok, %{state | peers: peers}}
+  end
 
   def handle_call({:client_request, client_info, operation}, from, state),
     do: {:noreply, state, {:client_request, :maps.put(:reply_to, from, client_info), operation}}
@@ -71,7 +89,14 @@ defmodule Vsr.LawKv do
     {%{state | data: data}, result}
   end
 
-  def send_vsr(node_id, message, state), do: send(:maps.get(node_id, state.peers), {:"$vsr", message})
+  def send_vsr(node_id, message, state) do
+    Process.put(:law_outbox, [{node_id, message} | Process.get(:law_outbox, [])])
+    send(:maps.get(node_id, state.peers), {:"$vsr", message})
+  end
+
+  def persist_state(durable, _state), do: Process.put(:law_disk, durable)
+
+  def load_state(_state), do: Process.get(:law_disk)
 
   def send_reply(%{reply_to: reply_to}, reply, _vsr_state), do: GenServer.reply(reply_to, reply)
 

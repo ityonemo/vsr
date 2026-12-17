@@ -15,7 +15,7 @@ defmodule Vsr.Laws.SingleReplicaTest do
 
   @moduletag timeout: :infinity
 
-  @replica {VsrServer,
+  @replica {Vsr.Laws.RefinedServer,
             {Vsr.LawKv,
              node_id: :r0,
              replicas: [:r0],
@@ -26,15 +26,17 @@ defmodule Vsr.Laws.SingleReplicaTest do
   laws "single replica" do
     Vsr.Laws.Setup.declarations()
 
+    def vsr([replica]), do: replica.state.vsr
+
     server_law well_formed_and_linearizable,
       servers: [r0: @replica],
       clients: [clients: {Vsr.Laws.Client, :r0}],
       instances: 2,
       turns: 2,
-      invariants: [r0: Properties.well_formed?(state)],
+      invariants: [r0: Properties.well_formed?(state.vsr)],
       ensures:
-        Properties.replies_match?(hd(servers.r0).state, clients.clients) and
-          Properties.at_most_once?(hd(servers.r0).state),
+        Properties.replies_match?(vsr(servers.r0), clients.clients) and
+          Properties.at_most_once?(vsr(servers.r0)),
       # VsrServer enumerates maps, whose order only compiled code computes.
       trust: :native,
       proof: ~LEAN"""

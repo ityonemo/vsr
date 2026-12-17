@@ -188,7 +188,7 @@ defmodule ViewChangeTest do
       state = VsrServer.dump(replica1)
       assert state.status == :view_change
       # Votes received from others; the duplicate is recorded once
-      assert Map.fetch!(state.view_change_votes, 1) == [node3_id]
+      assert state.start_view_changes == [node3_id]
 
       # Exactly one DO-VIEW-CHANGE went to the primary of view 1
       assert [%DoViewChange{view: 1, from: ^node1_id}] =
@@ -197,57 +197,31 @@ defmodule ViewChangeTest do
   end
 
   describe "do_view_change_impl/2" do
-    test "processes DoViewChange messages when primary in view_change", %{
-      replicas: [replica1 | _],
-      node_ids: [node1_id, node2_id, _node3_id]
-    } do
-      # Check who should be primary for view 1
-      initial_state = VsrServer.dump(replica1)
-      all_replicas = [initial_state.node_id | MapSet.to_list(initial_state.replicas)]
-      sorted_replicas = Enum.sort(all_replicas)
-      primary_for_view1 = Enum.at(sorted_replicas, rem(1, length(sorted_replicas)))
-      is_replica1_primary_for_view1 = node1_id == primary_for_view1
+    test "a DoViewChange for a later view starts the view change and is kept" do
+      # Isolated, with ids sorted so that this replica (vp2) leads view 1
+      unique_id = System.unique_integer([:positive])
+      [node1_id, node2_id, node3_id] = for n <- 1..3, do: :"vp#{n}_#{unique_id}"
+      replica = isolated_replica(node2_id, [node1_id, node3_id])
 
-      # Put replica1 in view_change status for view 1
-      telemetry_ref = TelemetryHelper.expect([:state, :status_change])
-      start_view_change_msg = %StartViewChange{view: 1, replica: node1_id}
-      VsrServer.vsr_send(replica1, start_view_change_msg)
-      TelemetryHelper.wait_for(telemetry_ref, &(&1.new_status == :view_change))
-
-      # Verify replica1 transitioned to view_change status
-      state_after_start = VsrServer.dump(replica1)
-      assert state_after_start.status == :view_change
-      assert state_after_start.view_number == 1
-
-      # Send DoViewChange message (only processed if replica1 is primary for view 1)
-      telemetry_ref2 = TelemetryHelper.expect([:view_change, :do_view_change, :received])
-
-      do_view_change_msg = %DoViewChange{
+      VsrServer.vsr_send(replica, %DoViewChange{
         view: 1,
-        # Empty log for test
         log: [],
         last_normal_view: 0,
         op_number: 0,
         commit_number: 0,
-        from: node2_id
-      }
+        from: node3_id
+      })
 
-      VsrServer.vsr_send(replica1, do_view_change_msg)
-      TelemetryHelper.wait_for(telemetry_ref2)
+      # §6.1: it moves to view 1 and sends START-VIEW-CHANGE; §6.3: it keeps
+      # the DO-VIEW-CHANGE, and waits for its own, which needs a
+      # START-VIEW-CHANGE from another replica first (§6.2).
+      state = VsrServer.dump(replica)
+      assert state.status == :view_change
+      assert state.view_number == 1
+      assert Map.keys(state.do_view_changes) == [node3_id]
 
-      # Check that the message was processed (only if replica1 is primary for view 1)
-      state = VsrServer.dump(replica1)
-
-      if is_replica1_primary_for_view1 do
-        assert Map.has_key?(state.view_change_votes, {:do_view_change, 1})
-      else
-        # If not primary, DoViewChange should be ignored, test should still pass
-        # Just verify no crash occurred
-        assert true
-      end
-
-      TelemetryHelper.detach(telemetry_ref)
-      TelemetryHelper.detach(telemetry_ref2)
+      assert [%StartViewChange{view: 1, replica: ^node2_id}] =
+               received_by(node1_id) |> Enum.filter(&match?(%StartViewChange{}, &1))
     end
 
     test "transitions to normal status after collecting majority DoViewChange messages" do
@@ -315,7 +289,8 @@ defmodule ViewChangeTest do
       assert updated_state.last_normal_view == 2
       assert updated_state.op_number == 5
       assert updated_state.commit_number == 3
-      assert updated_state.view_change_votes == %{}
+      assert updated_state.start_view_changes == []
+      assert updated_state.do_view_changes == %{}
       assert updated_state.inner.data == %{"k1" => 1, "k2" => 2, "k3" => 3}
 
       TelemetryHelper.detach(telemetry_ref)

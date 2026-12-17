@@ -23,7 +23,9 @@ Line numbers refer to commit `33d3e0e` and are approximate (`~`).
 | **Missing** | The spec requires it; the code has nothing for it. |
 | **Substitution** | Allowed by §0.2. |
 | **Verified** | Holds, according to a passing Lynx law or test (named). |
+| **Bounded** | Holds in every run within the bounds of the laws of §9, which are exhaustive only within those bounds. |
 | **Fixed** | Was a fault, confirmed by a Lynx counterexample, and corrected. The law that found it now passes (named). |
+| **Corrected** | Was a fault found by reading the code, and rewritten to follow the spec without a counterexample first. The refinement check of the laws (§9) now covers it wherever the bounded runs reach it. |
 
 Every fault has an identifier `F<n>`. §11 lists them all.
 
@@ -48,7 +50,7 @@ how a replica responds to a protocol message.
 | Requirement | Status | Notes |
 |---|---|---|
 | Crash failures only | Conforms | |
-| Safe under loss, duplication, reordering | **Fault (suspected)** | Several handlers are unsafe under duplication or late delivery: F2, F3, F10. |
+| Safe under loss, duplication, reordering | Conforms | The handlers unsafe under duplication or late delivery are fixed or corrected (F2, F3, F10). |
 | Quorum size `K - f` | Conforms | `count > div(cluster_size, 2)` equals `K - f` for every `K`. |
 
 ## 2. Configuration and Primary Selection
@@ -62,12 +64,13 @@ how a replica responds to a protocol message.
 | Variable | Status | Notes |
 |---|---|---|
 | `view_number`, `op_number`, `commit_number`, `log`, `client_table`, `last_normal_view` | Conforms | Struct fields of the same names (~726). |
-| `status` | **Fault** | `:normal`, `:view_change`, plus `:uninitialized` (Substitution). There is no `:recovering` (F11). |
+| `status` | Conforms | `:normal`, `:view_change`, plus `:uninitialized` (Substitution). `recovering` is unused once state is durable (SPECIFICATION.md §8). |
 | Log entries with viewstamp | Conforms | `Vsr.LogEntry` records `view` and `op_number`. It stores the client's `from` (`sender_id`) rather than the REQUEST with `c, s`. |
-| `prepare_oks` as sets of replicas | **Fault (suspected)** | `prepare_ok_count` is a counter (F2). |
-| `start_view_changes` as sets of replicas | Conforms | `view_change_votes[v]` is a list deduplicated by sender. |
-| `do_view_changes` one per sender | **Fixed** | Deduplicated by sender; the primary's own is counted once (F1). |
-| Invariants I1–I6 (§3.1) | Unverified | Lynx targets. |
+| `prepare_oks` as sets of replicas | **Corrected** | `prepare_oks` maps each backup to the largest op-number it acknowledged in the current view; the backups that prepared op `n` are those mapped to `n` or more (F2). |
+| `start_view_changes` as sets of replicas | Conforms | `start_view_changes`, the other replicas heard from in the current view. |
+| `do_view_changes` one per sender | **Fixed** | `do_view_changes`, keyed by sender; the primary's own is counted once (F1). |
+| Whether DO-VIEW-CHANGE was sent (§6.2, §8) | Conforms | `do_view_change_sent`, durable. |
+| Invariants I1–I6 (§3.1) | Bounded | Checked at every step by the laws (§9). |
 
 ## 4. Messages
 
@@ -77,8 +80,8 @@ how a replica responds to a protocol message.
 | PREPARE | Conforms | Also carries `from` (the client) and `leader_id`. |
 | PREPARE-OK, COMMIT, START-VIEW-CHANGE, DO-VIEW-CHANGE, START-VIEW, GET-STATE | Conforms | |
 | REPLY | **Fault (deviation)** | `send_reply/3` sends only the result, without `v` and `s` (F17). |
-| NEW-STATE | **Fault (deviation)** | Carries `state_machine_state` (F19). |
-| RECOVERY, RECOVERY-RESPONSE | **Missing** | F11. |
+| NEW-STATE | Conforms | `NewState`: `v, l, n, k`, and the sender (F19 corrected). |
+| RECOVERY, RECOVERY-RESPONSE | Not required | Unused once state is durable (SPECIFICATION.md §8). |
 | (extra) `Heartbeat` | **Fault (deviation)** | Not a protocol message (F18). |
 | (extra) `StartViewChangeAck`, `ViewChangeOk` | **Fault (deviation)** | Dead definitions (F20). |
 
@@ -88,9 +91,9 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Process only while `normal` | **Fault (suspected)** | `prepare_impl` (~1119) and `commit_impl` (~1261) do not check status (F12). |
+| Process only while `normal` | **Corrected** | `normal_message_view/2`, for PREPARE, PREPARE-OK and COMMIT (F12). |
 | Drop messages from older views | Conforms | |
-| Higher view → state transfer first | **Fault (suspected)** | `prepare_impl` (~1143) adopts the view and processes the PREPARE on top of a possibly stale log (F5). |
+| Higher view → state transfer first | **Corrected** | `start_state_transfer/3` (§7 case 2), for PREPARE, PREPARE-OK and COMMIT (F5). |
 
 ### 5.2 Client request
 
@@ -108,26 +111,26 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| In op-number order; wait or state-transfer on a gap | **Fault (suspected)** | A gap is silently ignored (~1230), with no state transfer (F23). |
-| Duplicate → change nothing, may re-ack | Conforms | ~1183. |
-| Never overwrite an entry | **Fault (suspected)** | Overwrites a conflicting entry in place (~1207) (F6). |
-| Apply `k` from PREPARE | **Missing** | The PREPARE's `commit_number` is ignored by the backup (F24). |
-| Backups update `client_table` | **Missing** | F8. |
+| In op-number order; wait or state-transfer on a gap | **Corrected** | A gap sends GET-STATE for the requests after `op_number` (§7 case 1) (F23). |
+| Duplicate → change nothing, may re-ack | Conforms | Dropped without a re-ack, which the spec allows. |
+| Never overwrite an entry | **Corrected** | Only the next entry is appended (F6). |
+| Apply `k` from PREPARE | **Corrected** | `apply_commit_number/2` (F24). |
+| Backups update `client_table` | **Corrected** | `append_log_entry/2` records every appended request (F8). |
 
 ### 5.4 PREPARE-OK
 
 | Rule | Status | Notes |
 |---|---|---|
-| Count distinct replicas | **Fault (suspected)** | `increment_ok_count` (~1828) counts messages (F2). |
-| A PREPARE-OK for `n` covers earlier ops | Conforms (in effect) | Committing `n` commits everything below it: `max(commit_number, op_number)` (~1856). |
+| Count distinct replicas | **Corrected** | `commit_prepared/1` commits the largest op prepared by `f` different backups (F2). |
+| A PREPARE-OK for `n` covers earlier ops | Conforms | Each backup's largest acknowledged op-number counts for every op up to it. |
 | Execute in order, reply | Conforms, except REPLY format (F17) | `apply_committed_operations`. |
 
 ### 5.5 COMMIT
 
 | Rule | Status | Notes |
 |---|---|---|
-| Never advance `commit_number` past a missing entry | **Fault (suspected)** | `commit_impl` (~1272) jumps to `k`. `get_log_entries_range` (~2063) skips missing entries silently (F7). |
-| Backups update `client_table`, no replies | Partly | No replies (Conforms); no client table (F8). |
+| Never advance `commit_number` past a missing entry | **Corrected** | `apply_commit_number/2` asks for the missing requests instead (§7 case 1) (F7). |
+| Backups update `client_table`, no replies | **Corrected** | Every replica records results in its client table; only the primary replies (F8). |
 
 ### 5.6 Idle primary
 
@@ -147,15 +150,15 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Timer → view change to `view_number + 1` | Conforms | `start_manual_view_change` (~1755). |
-| `last_normal_view` only updated when leaving `normal` | **Fault (suspected)** | The START-VIEW-CHANGE path sets it unconditionally (~1437) (F4). |
-| A higher-view DO-VIEW-CHANGE starts a view change | **Missing** | Dropped unless already in that view (F25). |
+| Timer → view change to `view_number + 1` | Conforms | `start_timeout_view_change/1`. |
+| `last_normal_view` only updated when leaving `normal` | **Corrected** | `enter_view/2` (F4). |
+| A higher-view DO-VIEW-CHANGE starts a view change | **Corrected** | `do_view_change_impl/2` (F25). |
 
 ### 6.2 START-VIEW-CHANGE
 
 | Rule | Status | Notes |
 |---|---|---|
-| Send DO-VIEW-CHANGE after `f` others, once per view | **Fixed** | The quorum was `f + 1` votes, and only a replica whose timer fired sends its own vote to itself. A replica that joined on another's START-VIEW-CHANGE therefore needed `f + 1` others, so with `n = 3` and the primary down the view change stalled. Now `maybe_send_do_view_change/1` counts `f` others, and records the send so it happens once per view (F27). |
+| Send DO-VIEW-CHANGE after `f` others, once per view | **Fixed** | The quorum was `f + 1` votes, and only a replica whose timer fired sends its own vote to itself. A replica that joined on another's START-VIEW-CHANGE therefore needed `f + 1` others, so with `n = 3` and the primary down the view change stalled. Now `maybe_send_do_view_change/1` counts `f` others, and records the send in the durable `do_view_change_sent`, so it happens once per view even across a restart (F27). |
 
 ### 6.3 DO-VIEW-CHANGE
 
@@ -165,7 +168,7 @@ how a replica responds to a protocol message.
 | Choose the log by largest `(v', n)`, adopt it whole | Conforms | From the DO-VIEW-CHANGE messages only, no longer also from the primary's current state. |
 | `commit_number :=` max `k` | Conforms | |
 | `last_normal_view := v` | **Fixed** | Was left at the old view (F26). |
-| Rebuild `client_table` | **Missing** | F8. |
+| Rebuild `client_table` | **Corrected** | `rebuild_client_table/1` (F8). |
 | Execute committed ops, send replies | **Fixed** | `commit_number` was set before `apply_committed_operations/2`, which then executed nothing (F26; `laws/view_change_test.exs`). |
 
 ### 6.4 START-VIEW
@@ -176,36 +179,36 @@ how a replica responds to a protocol message.
 | `commit_number :=` max of its own and `k`; execute | **Fixed** | Was overwritten by `k`, backwards in `laws/view_change_test.exs` (an old primary that had executed op 1 accepted `k = 0`), and the newly committed operations were not executed (F3, F26). |
 | `last_normal_view := w`, `op_number :=` length of the log | **Fixed** | `last_normal_view` was not set; `op_number` came from the message (F26). |
 | Send PREPARE-OK for uncommitted ops | **Fixed** | One PREPARE-OK for the new op-number, which covers the earlier ones (§5.4) (F9). |
-| Update `client_table` | **Missing** | F8. |
+| Update `client_table` | **Corrected** | `rebuild_client_table/1` (F8). |
 
 ### 6.5 Client table across a view change
 
 | Rule | Status | Notes |
 |---|---|---|
-| Client table agrees with the log | **Missing** | Only the primary keeps a table. It is not transferred in a view change (F8). |
+| Client table agrees with the log | **Corrected** | Every replica keeps the table. After a new log is installed it keeps the results of executed requests and records the requests after `commit_number` as not executed (F8). |
 
 ### 6.6 Failed view changes
 
 | Rule | Status | Notes |
 |---|---|---|
-| A stalled view change leads to a further one | **Fault (suspected)** | The inactivity timeout acts only in `:normal` (~2286), and nothing re-arms the timer during a view change. A stalled view change never retries (F22). |
+| A stalled view change leads to a further one | **Corrected** | Every replica but a normal primary runs the timer, in `view-change` too, and its expiry starts a view change to the next view (F22). |
 
 ## 7. State Transfer
 
 | Rule | Status | Notes |
 |---|---|---|
-| Case 1 (gap in current view) | **Missing** | F23. |
-| Case 2 (later view: move to the view in `view-change`, keep the log until NEW-STATE, then replace what follows `commit_number`; the correction in SPECIFICATION.md §7) | **Missing** | GET-STATE is sent only on a log conflict (~1197). The code does not truncate early, so the paper's bug does not arise, but it does not wait in `view-change` either. |
-| Answer only while `normal` in view `v` | **Fault (suspected)** | `get_state_impl` (~1280) answers in any status and any view (F10). |
-| Log suffix only | **Fault (deviation)** | Sends a snapshot (F19). |
-| PREPARE-OK after installing NEW-STATE (the correction in SPECIFICATION.md §7) | **Missing** | `new_state_impl` (~1339) sends no PREPARE-OK. |
-| Never move `view_number` or `commit_number` backwards | **Fault (suspected)** | `new_state_impl` (~1339) accepts `view >= view_number` and overwrites `commit_number` (F10). |
+| Case 1 (gap in current view) | **Corrected** | `request_missing_operations/1`, to the primary (F23). |
+| Case 2 (later view: move to the view in `view-change`, keep the log until NEW-STATE, then replace what follows `commit_number`; the correction in SPECIFICATION.md §7) | **Corrected** | `start_state_transfer/3` and `new_state_impl/2` (F5). |
+| Answer only while `normal` in view `v` | **Corrected** | `get_state_impl/2` (F10). |
+| Log suffix only | **Corrected** | The entries after `n'` (F19). |
+| PREPARE-OK after installing NEW-STATE (the correction in SPECIFICATION.md §7) | **Corrected** | `install_new_state/3`. |
+| Never move `view_number` or `commit_number` backwards | **Corrected** | NEW-STATE is installed only for the current view, and `commit_number` only advances (F10). |
 
 ## 8. Recovery
 
 | Rule | Status | Notes |
 |---|---|---|
-| Durable state before sending (the correction in SPECIFICATION.md §8) | **Partial** | `persist_state/2` is called with `view_number`, `status`, `last_normal_view` and `commit_number` before every message, client replies included; `load_state/1` restores them at start, `op_number` comes from the log, and committed operations are replayed into the state machine. The default callbacks are no-op stubs; Maelstrom keeps the state in a DETS file next to its log (`<node>_state.dets`), so a restarted Maelstrom node carries on from it. Whether DO-VIEW-CHANGE was sent is not tracked or persisted: the code sends it on reaching a quorum of START-VIEW-CHANGEs. |
+| Durable state before sending (the correction in SPECIFICATION.md §8) | Conforms | `persist_state/2` is called with `view_number`, `status`, `last_normal_view`, `commit_number` and `do_view_change_sent` before every message, client replies included, and at the end of any callback that changed them, so a restart loses nothing. `load_state/1` restores them at start, `op_number` comes from the log, and the committed operations are replayed into the state machine and the client table. The default callbacks are no-op stubs; Maelstrom keeps the state in a DETS file next to its log (`<node>_state.dets`). `laws/restart_test.exs` checks that a restart changes nothing the model sees. |
 | Diskless recovery protocol (the paper's, replaced) | Not required | Unsafe as written: SPECIFICATION.md §8. Not implemented, which is now correct. |
 
 ### 8.1 Client recovery
@@ -216,38 +219,55 @@ how a replica responds to a protocol message.
 
 ## 9. Correctness Properties
 
-Nothing in this section has been verified yet. The plan is to state each
-property as a Lynx `server_law` and record the law here once it passes.
+The laws in `laws/` run with `MIX_ENV=lynx mix test`. Each explores every
+interleaving of the messages, timers and client calls of a bounded run, and
+all pass:
 
-Bounded laws in `laws/` (run with `MIX_ENV=lynx mix test`) currently pass.
-They check I1–I5 at every step, and S1, S5 and S7 at the end of every run.
-Each run is three replicas and one client taking two turns, where a turn is a
-write, a read, or (in `view_change_test.exs`) firing a backup's view-change
-timer. That is exhaustive over interleavings within that bound only, so no
-row below is marked verified on their account. `view_change_test.exs` found
-F1, F3 and F26.
+| Law | Bound |
+|---|---|
+| `single_replica_test.exs` | One replica, two clients, two requests each (writes, reads, re-sends). |
+| `three_replicas_test.exs` `normal_operation` | Three replicas, one client, two requests. |
+| `three_replicas_test.exs` `two_clients` | Three replicas, two clients, one request each. |
+| `view_change_test.exs` | Three replicas; two turns, each a write or the timeout of any replica. |
+| `restart_test.exs` | Three replicas; two turns, each a write, a backup's timeout, or the crash and restart of any replica. |
+
+**What they check.**
+- I1–I5 at every step.
+- S1 agreement and S7 linearizable replies at the end of every run. S5 at-most-once execution too, in the laws without view changes.
+- **Refinement**, at every step: each callback of every replica is a sequence of steps of the Lean model `Vrr` (`lean/Vrr/Model.lean`), whose safety (S1–S4) and liveness are proved there.
+  - A restart must change nothing the model sees, which is the model's `restart`.
+  - `Vsr.Laws.Refinement` transcribes the model's actions into Elixir, and `Vsr.Laws.RefinedServer` applies the check to each callback.
+  - The check maps server states and messages to the model's. A run in which some step is not a model step fails, with that step as the exit reason.
+- Deliberately breaking the server confirms the check catches faults. With `do_view_change_sent` dropped from the durable fields, `restart_test.exs` fails: a replica that sent DO-VIEW-CHANGE restarts and comes back without the flag.
+
+**Limits.**
+- The bounds are small. Three turns of the view-change nemesis exhaust the 14 GB the check is given, so longer runs are unexplored.
+- Lynx delivers messages between two processes in order and loses none, so within these bounds a replica rarely, if ever, falls behind far enough to need state transfer (§7). State transfer rests mainly on its unit tests.
+- The refinement is to a transcription of the model: the Elixir of `Vsr.Laws.Refinement` is checked against `lean/Vrr/Model.lean` by reading, not by proof.
+
+The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to the spec after that, and pass the same laws.
 
 | Property | Status | At risk from |
 |---|---|---|
-| I1–I6 | Unverified | F7 (I2, I3) |
-| M1 view monotonicity | Unverified | F10 |
-| M2 commit monotonicity | Unverified | F3, F10 |
-| M3 append-only within a view | Unverified | F3, F6 |
-| S1 agreement | Unverified | F1, F5, F6, F7 |
-| S2 survival of committed operations | Unverified | F1, F2, F3, F4, F11 |
-| S3 quorum | Unverified | F2, F6 |
-| S4 one history per view | Unverified | |
-| S5 at-most-once execution | Unverified | F8, F15 |
+| I1–I6 | Bounded (laws) | |
+| M1 view monotonicity | Bounded (refinement) | |
+| M2 commit monotonicity | Bounded (refinement) | |
+| M3 append-only within a view | Bounded (refinement) | |
+| S1 agreement | Bounded (laws, refinement) | |
+| S2 survival of committed operations | Bounded (refinement) | |
+| S3 quorum | Bounded (refinement) | |
+| S4 one history per view | Bounded (refinement) | |
+| S5 at-most-once execution | Bounded (laws without view changes) | F15 |
 | S6 validity | Unverified | |
-| S7 linearizability | Unverified | F17 |
-| S8 recovery | Unverified | F11 |
-| L1–L4 liveness | Unverified | F9, F22, F23, F25 |
+| S7 linearizability | Bounded (laws) | F17 |
+| S8 recovery | Bounded (`restart_test.exs`) | |
+| L1–L4 liveness | Unverified | The laws state no liveness property. |
 
 ## 10. Service Requirements
 
 | Requirement | Status | Notes |
 |---|---|---|
-| Up-call for committed ops, in order, once each | Conforms, except F7 | `handle_commit/2`. |
+| Up-call for committed ops, in order, once each | Conforms | `handle_commit/2`. |
 | Deterministic service | Application's responsibility | |
 | Non-deterministic values predicted by the primary | **Missing** | No mechanism. Applications must avoid non-deterministic operations. |
 
@@ -258,29 +278,29 @@ F1, F3 and F26.
 | ID | Kind | Spec § | Summary |
 |---|---|---|---|
 | F1 | fixed | 6.3 | New primary counts its own DO-VIEW-CHANGE twice; with `n = 3` can start a view from its own log alone and lose committed operations. |
-| F2 | suspected | 5.4 | PREPARE-OKs counted, not deduplicated by sender; duplicates can fake a quorum (`n >= 5`). |
+| F2 | corrected | 5.4 | PREPARE-OKs counted, not deduplicated by sender; duplicates could fake a quorum (`n >= 5`). |
 | F3 | fixed | 6.4 | Late or duplicate START-VIEW accepted while `normal`; can truncate the log and move `commit_number` backwards. |
-| F4 | suspected | 6.1 | `last_normal_view` overwritten while already in `view-change`. |
-| F5 | suspected | 5.1 | Higher-view PREPARE adopted without state transfer. |
-| F6 | suspected | 5.3 | Conflicting log entry overwritten in place during normal operation. |
-| F7 | suspected | 5.5 | `commit_number` advanced past missing entries, which are never executed. |
-| F8 | missing | 5.3, 6.5 | Backups keep no client table, so it is lost in a view change. |
+| F4 | corrected | 6.1 | `last_normal_view` overwritten while already in `view-change`. |
+| F5 | corrected | 5.1 | Higher-view PREPARE adopted without state transfer. |
+| F6 | corrected | 5.3 | Conflicting log entry overwritten in place during normal operation. |
+| F7 | corrected | 5.5 | `commit_number` advanced past missing entries, which were never executed. |
+| F8 | corrected | 5.3, 6.5 | Backups kept no client table, so it was lost in a view change. |
 | F9 | fixed | 6.4 | No PREPARE-OK for uncommitted entries after START-VIEW. |
-| F10 | suspected | 7 | GET-STATE answered in any status; NEW-STATE can move state backwards. |
-| F11 | missing | 8 | No recovery protocol, and durability covers only the log. |
-| F12 | suspected | 5.1 | PREPARE and COMMIT processed regardless of status. |
+| F10 | corrected | 7 | GET-STATE answered in any status; NEW-STATE could move state backwards. |
+| F11 | corrected | 8 | The paper's recovery protocol is replaced by durable state (SPECIFICATION.md §8, correction), which now covers everything §8 lists, `do_view_change_sent` included. |
+| F12 | corrected | 5.1 | PREPARE and COMMIT processed regardless of status. |
 | F13 | deviation | 5.2 | Backups forward client requests. |
 | F14 | deviation | 5.2 | Waiter list for duplicate in-flight requests. |
 | F15 | deviation | 5.2 | Requests without client id or request number accepted. |
 | F16 | deviation | 5.2 | Error replies. `:not_primary` removed; `:no_quorum` remains for a misconfigured `replicas` list. |
 | F17 | deviation | 4, 5.4 | REPLY lacks view-number and request number. |
 | F18 | deviation | 5.6 | Separate Heartbeat message instead of COMMIT. |
-| F19 | deviation | 7 | NEW-STATE carries an application snapshot. |
+| F19 | corrected | 7 | NEW-STATE carried an application snapshot instead of the log suffix. |
 | F20 | deviation | 4 | Dead message types and fields. |
 | F21 | missing | 5.7, 8.1 | No client proxy. |
-| F22 | suspected | 6.6 | Stalled view change never retries; the timer is not re-armed outside `normal`. |
-| F23 | missing | 5.3, 7 | No state transfer for gaps in the current view. |
-| F24 | missing | 5.3 | Backup ignores the commit-number in PREPARE. |
-| F25 | missing | 6.1, 6.3 | Higher-view DO-VIEW-CHANGE does not start a view change. |
+| F22 | corrected | 6.6 | A stalled view change never retried; the timer was not re-armed outside `normal`. |
+| F23 | corrected | 5.3, 7 | No state transfer for gaps in the current view. |
+| F24 | corrected | 5.3 | Backup ignored the commit-number in PREPARE. |
+| F25 | corrected | 6.1, 6.3 | Higher-view DO-VIEW-CHANGE did not start a view change. |
 | F26 | fixed | 6.3, 6.4 | After a view change, committed operations were not executed, `last_normal_view` was not set, and `op_number` came from the message rather than the log. |
 | F27 | fixed | 6.2 | A replica that joined a view change on another's START-VIEW-CHANGE did not count itself and needed `f + 1` others; with `n = 3` and the primary down the view change stalled. Found by isolating the unit tests from the live cluster. |

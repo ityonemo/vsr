@@ -3,14 +3,12 @@ defmodule VsrProtocolCorrectnessTest do
   Tests for VSR protocol correctness issues identified in security reviews.
 
   These tests verify that the VSR implementation correctly handles:
-  - PrepareOk routing with leader_id
   - View validation in Heartbeat messages
   - Committed operation application after view changes
-  - Secure NewState handling
+  - State transfer
   - Correct quorum thresholds
   - Proper log selection during view changes
   - Timer resets on role changes
-  - View-keyed prepare_ok_count
   - Client deduplication
   """
 
@@ -77,32 +75,32 @@ defmodule VsrProtocolCorrectnessTest do
       assert true
     end
 
-    test "higher-view Prepare messages update local view before processing", %{replica: replica} do
+    test "a Prepare of a later view starts state transfer instead of being accepted", %{
+      replica: replica
+    } do
       state = VsrServer.dump(replica)
-      current_view = state.view_number
-      higher_view = current_view + 2
+      higher_view = state.view_number + 2
 
-      # Create a Prepare with higher view
-      prepare = %Prepare{
-        view: higher_view,
-        op_number: 1,
-        operation: {:test_op, "data"},
-        commit_number: 0,
-        from: self(),
-        # Use self() PID instead of node_id atom
-        leader_id: self()
-      }
+      send(
+        replica,
+        {:"$vsr",
+         %Prepare{
+           view: higher_view,
+           op_number: 1,
+           operation: {:test_op, "data"},
+           commit_number: 0,
+           from: self(),
+           leader_id: self()
+         }}
+      )
 
-      # Send the prepare message
-      send(replica, {:"$vsr", prepare})
-
-      # Wait for processing
-      :timer.sleep(50)
-
-      # Verify the view was updated
+      # §5.1, §7 case 2: the replica moves to the later view in view-change,
+      # keeps its log, and does not take the PREPARE.
       new_state = VsrServer.dump(replica)
       assert new_state.view_number == higher_view
-      assert new_state.status == :normal
+      assert new_state.status == :view_change
+      assert new_state.last_normal_view == state.view_number
+      assert new_state.op_number == 0
     end
   end
 
@@ -322,73 +320,56 @@ defmodule VsrProtocolCorrectnessTest do
     end
   end
 
-  describe "Secure NewState handling" do
-    test "NewState is only accepted from verified leaders", %{replica: replica} do
+  describe "State transfer (§7)" do
+    test "a normal replica appends the requests after its op-number", %{replica: replica} do
       state = VsrServer.dump(replica)
-      initial_view = state.view_number
-      initial_op_number = state.op_number
 
-      # Test case 1: NewState from wrong leader should be rejected
-      fake_leader = :"fake_leader_#{System.unique_integer([:positive])}"
+      entries =
+        for n <- 1..2 do
+          %LogEntry{view: 0, op_number: n, operation: {:write, "k#{n}", n}, sender_id: nil}
+        end
 
-      invalid_new_state = %NewState{
-        view: state.view_number + 1,
-        log: [],
-        op_number: 5,
-        commit_number: 3,
-        state_machine_state: %{},
-        # Wrong leader
-        leader_id: fake_leader
-      }
+      send(
+        replica,
+        {:"$vsr",
+         %NewState{
+           view: state.view_number,
+           log: entries,
+           op_number: 2,
+           commit_number: 2,
+           leader_id: :other
+         }}
+      )
 
-      # Send invalid NewState
-      send(replica, {:"$vsr", invalid_new_state})
-
-      # Wait for processing
-      :timer.sleep(50)
-
-      # Verify state wasn't updated (since sender isn't verified leader)
-      after_invalid = VsrServer.dump(replica)
-      assert after_invalid.view_number == initial_view
-      assert after_invalid.op_number == initial_op_number
-
-      # Test case 2: NewState from correct leader should be accepted
-      # For a simple test, we can use the current node as the expected leader
-      expected_leader = state.node_id
-
-      valid_new_state = %NewState{
-        view: state.view_number + 1,
-        log: [],
-        op_number: 7,
-        commit_number: 5,
-        state_machine_state: %{test: :data},
-        # Correct leader
-        leader_id: expected_leader
-      }
-
-      # Send valid NewState
-      send(replica, {:"$vsr", valid_new_state})
-
-      # Wait for processing
-      :timer.sleep(50)
-
-      # Verify state was updated (since sender is verified leader)
-      after_valid = VsrServer.dump(replica)
-      assert after_valid.view_number == state.view_number + 1
-      assert after_valid.op_number == 7
-      assert after_valid.commit_number == 5
-    end
-  end
-
-  describe "Prepare/ACK accounting by view" do
-    test "prepare_ok_count is keyed by {view, op_number}", %{replica: _replica} do
-      # This test would verify that ACK counts are properly keyed by view
-      assert true
+      new_state = VsrServer.dump(replica)
+      assert new_state.op_number == 2
+      assert new_state.commit_number == 2
+      assert new_state.inner.data == %{"k1" => 1, "k2" => 2}
     end
 
-    test "prepare_ok_count is cleared on view change", %{replica: _replica} do
-      # This test would verify that old ACK counts are cleared during view changes
-      assert true
+    test "a NEW-STATE of another view, or not after the op-number, is ignored", %{
+      replica: replica
+    } do
+      state = VsrServer.dump(replica)
+      entry = %LogEntry{view: 0, op_number: 2, operation: {:write, "k", 1}, sender_id: nil}
+
+      # Another view.
+      send(
+        replica,
+        {:"$vsr",
+         %NewState{view: 1, log: [entry], op_number: 2, commit_number: 0, leader_id: :other}}
+      )
+
+      # The entries after op 1, which this replica does not have.
+      send(
+        replica,
+        {:"$vsr",
+         %NewState{view: 0, log: [entry], op_number: 2, commit_number: 0, leader_id: :other}}
+      )
+
+      new_state = VsrServer.dump(replica)
+      assert new_state.view_number == state.view_number
+      assert new_state.op_number == 0
     end
   end
 

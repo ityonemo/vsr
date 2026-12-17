@@ -1,8 +1,8 @@
 defmodule Vsr.Laws.ViewChangeTest do
   @moduledoc """
   Laws for a group of three replicas (`n = 3`, `f = 1`) across view changes
-  (SPECIFICATION.md §6). A nemesis client fires backups' primary-inactivity
-  timeouts at arbitrary points, so every interleaving of client requests,
+  (SPECIFICATION.md §6). A nemesis client fires any replica's
+  primary-inactivity timeout at arbitrary points, so every interleaving of client requests,
   normal-operation messages and view-change messages is explored.
   """
 
@@ -16,7 +16,7 @@ defmodule Vsr.Laws.ViewChangeTest do
   @moduletag timeout: :infinity
 
   replica = fn node_id ->
-    {VsrServer,
+    {Vsr.Laws.RefinedServer,
      {Vsr.LawKv,
       node_id: node_id,
       replicas: [:r0, :r1, :r2],
@@ -32,16 +32,23 @@ defmodule Vsr.Laws.ViewChangeTest do
   laws "view change" do
     Vsr.Laws.Setup.declarations()
 
-    def replicas(servers), do: [hd(servers.r0), hd(servers.r1), hd(servers.r2)]
+    def vsr([replica]), do: replica.state.vsr
+
+    def replicas(servers), do: Enum.map([servers.r0, servers.r1, servers.r2], &%{state: vsr(&1)})
 
     def safe?(replica),
-      do: Properties.log_well_formed?(replica) and Properties.executed_prefix?(replica)
+      do:
+        Properties.log_well_formed?(replica.vsr) and
+          Properties.executed_prefix?(replica.vsr)
 
-    # I1–I5 at every step, and S1 (agreement) and S7 (linearizable replies)
-    # at the end, with one write and one timeout, in either order.
+    # Refinement and I1–I5 at every step, and S1 (agreement) and S7
+    # (linearizable replies) at the end, over two turns, each a write or the
+    # timeout of any replica: so a write and a view change in either order,
+    # or two view changes, the second started by the former primary or by a
+    # replica still in view-change (§6.6).
     server_law view_change_safety,
       servers: [r0: @r0, r1: @r1, r2: @r2],
-      clients: [clients: {Vsr.Laws.NemesisClient, [:r1, :r2]}],
+      clients: [clients: {Vsr.Laws.NemesisClient, timeouts: [:r0, :r1, :r2]}],
       instances: 1,
       turns: 2,
       invariants: [r0: safe?(state), r1: safe?(state), r2: safe?(state)],
