@@ -499,6 +499,13 @@ defmodule VsrServer do
         GenServer.reply(from, reply)
       end
 
+      @doc false
+      # the default implementation keeps nothing: a replica that restarts starts over.
+      def persist_state(_durable_state, _vsr_state), do: :ok
+
+      @doc false
+      def load_state(_vsr_state), do: nil
+
       defoverridable child_spec: 1,
                      handle_call: 3,
                      handle_cast: 2,
@@ -509,7 +516,9 @@ defmodule VsrServer do
                      handle_commit: 2,
                      send_vsr: 3,
                      monitor_node: 3,
-                     send_reply: 3
+                     send_reply: 3,
+                     persist_state: 2,
+                     load_state: 1
     end
   end
 
@@ -728,6 +737,40 @@ defmodule VsrServer do
   """
   @callback send_reply(from :: term, reply :: term, inner_state :: term) :: term
 
+  @typedoc """
+  The replica state that must reach stable storage before the replica sends
+  any message (SPECIFICATION.md §8). The log is made durable through the
+  `log_*` callbacks.
+  """
+  @type durable_state :: %{
+          view_number: non_neg_integer(),
+          status: :normal | :view_change,
+          last_normal_view: non_neg_integer(),
+          commit_number: non_neg_integer()
+        }
+
+  @doc """
+  Writes the durable state to stable storage.
+
+  VsrServer calls this before it sends any message, client replies included,
+  with the state that message reflects, and sends only once it returns: the
+  write must be durable when it returns. Implementations may skip a write
+  when the state is unchanged.
+
+  The default does nothing, so a replica that restarts starts over. That is
+  safe only while no replica ever restarts; see SPECIFICATION.md §8.
+  """
+  @callback persist_state(durable_state :: durable_state(), inner_state :: term) :: term
+
+  @doc """
+  Reads the durable state last written by `c:persist_state/2`, when the
+  replica starts. Returns `nil` for a replica that has never written any.
+
+  On a restart VsrServer takes `op_number` from the log and re-applies the
+  committed operations to the state machine through `c:handle_commit/2`.
+  """
+  @callback load_state(inner_state :: term) :: durable_state() | nil
+
   @enforce_keys [:module]
   defstruct @enforce_keys ++
               [
@@ -819,11 +862,39 @@ defmodule VsrServer do
     end
   end
 
+  @durable_fields [:view_number, :status, :last_normal_view, :commit_number]
+
   @settable_fields ~w[view_number op_number commit_number prepare_ok_count view_change_votes last_normal_view heartbeat_timer_ref
   primary_inactivity_timer_ref primary_inactivity_timeout view_change_timeout heartbeat_interval status]a
   defp initialize_other_state({state, opts}) do
     {vsr_state_fields, maybe_inner_opts} = Keyword.split(opts, @settable_fields)
     {struct!(state, vsr_state_fields), maybe_inner_opts}
+  end
+
+  # SPECIFICATION.md §8 (correction): a restarted replica carries on from the
+  # state it wrote before it last sent anything.
+  defp restore_durable_state(state) do
+    case state.module.load_state(state.inner) do
+      nil ->
+        state
+
+      durable ->
+        state
+        |> struct!(Map.take(durable, @durable_fields))
+        |> Map.put(:op_number, get_log_length(state))
+        |> replay_committed()
+    end
+  end
+
+  # The state machine is an in-memory cache of the log: rebuild it.
+  defp replay_committed(state) do
+    state
+    |> get_all_log_entries()
+    |> Enum.take(state.commit_number)
+    |> Enum.reduce(state, fn entry, acc ->
+      {new_inner, _result} = acc.module.handle_commit(entry.operation, acc.inner)
+      %{acc | inner: new_inner}
+    end)
   end
 
   defp do_inner_init({state, opts}) do
@@ -835,11 +906,13 @@ defmodule VsrServer do
 
       {:ok, log, inner_state} ->
         %{state | inner: inner_state, log: log}
+        |> restore_durable_state()
         |> start_timers
         |> then(&{:ok, &1})
 
       {:ok, log, inner_state, extra} ->
         %{state | inner: inner_state, log: log}
+        |> restore_durable_state()
         |> start_timers
         |> then(&{:ok, &1, extra})
 
@@ -1512,7 +1585,7 @@ defmodule VsrServer do
           }
         )
 
-        send_to(state, new_primary, do_view_change_msg)
+        send_to(new_state, new_primary, do_view_change_msg)
       end
 
       {:noreply, new_state}
@@ -1568,7 +1641,7 @@ defmodule VsrServer do
             }
           )
 
-          send_to(state, new_primary, do_view_change_msg)
+          send_to(new_state, new_primary, do_view_change_msg)
         end
 
         {:noreply, new_state}
@@ -1924,7 +1997,10 @@ defmodule VsrServer do
         }
       )
 
-      # Send client replies and update client_table with results for deduplication
+      # Send client replies and update client_table with results for deduplication.
+      # A REPLY is a message too: the new commit-number is durable first (§8).
+      if primary?(state), do: persist_durable_state(%{state | commit_number: new_commit_number})
+
       updated_client_table =
         if primary?(state) do
           Enum.reduce(operation_results, state.client_table, fn {_op_num, result, sender_id},
@@ -2007,13 +2083,25 @@ defmodule VsrServer do
   end
 
   defp broadcast(state, message) do
+    persist_durable_state(state)
+
     Enum.each(MapSet.to_list(state.replicas), fn replica ->
-      send_to(state, replica, message)
+      send_vsr(state, replica, message)
     end)
   end
 
   defp send_to(state, node_id, message) do
+    persist_durable_state(state)
+    send_vsr(state, node_id, message)
+  end
+
+  defp send_vsr(state, node_id, message) do
     state.module.send_vsr(node_id, message, state.inner)
+  end
+
+  # SPECIFICATION.md §8 (correction): the state is durable before any message leaves.
+  defp persist_durable_state(state) do
+    state.module.persist_state(Map.take(state, @durable_fields), state.inner)
   end
 
   # Log operations

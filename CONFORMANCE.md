@@ -201,7 +201,7 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Durable state before sending (the correction in SPECIFICATION.md §8) | **Fault** | Only the log is durable (Maelstrom DETS). `view_number`, `status`, `last_normal_view` and whether DO-VIEW-CHANGE was sent are not. A restarted replica returns in view 0, `:normal`, and can accept PREPAREs from a deposed primary (F11). |
+| Durable state before sending (the correction in SPECIFICATION.md §8) | **Partial** | `persist_state/2` is called with `view_number`, `status`, `last_normal_view` and `commit_number` before every message, client replies included; `load_state/1` restores them at start, `op_number` comes from the log, and committed operations are replayed into the state machine. The default callbacks are no-op stubs, and Maelstrom does not implement them yet, so a restarted replica still returns in view 0 there (F11). Whether DO-VIEW-CHANGE was sent is not tracked or persisted: the code sends it on reaching a quorum of START-VIEW-CHANGEs. |
 | Diskless recovery protocol (the paper's, replaced) | Not required | Unsafe as written: SPECIFICATION.md §8. Not implemented, which is now correct. |
 
 ### 8.1 Client recovery
