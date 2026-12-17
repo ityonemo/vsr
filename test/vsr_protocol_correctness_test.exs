@@ -3,7 +3,7 @@ defmodule VsrProtocolCorrectnessTest do
   Tests for VSR protocol correctness issues identified in security reviews.
 
   These tests verify that the VSR implementation correctly handles:
-  - View validation in Heartbeat messages
+  - COMMIT as the heartbeat
   - Committed operation application after view changes
   - State transfer
   - Correct quorum thresholds
@@ -15,10 +15,12 @@ defmodule VsrProtocolCorrectnessTest do
   use ExUnit.Case, async: true
 
   alias Vsr.Message.Prepare
-  alias Vsr.Message.Heartbeat
+  alias Vsr.Message.Commit
   alias Vsr.Message.DoViewChange
   alias Vsr.Message.StartView
   alias Vsr.Message.NewState
+  alias Vsr.Message.Reply
+  alias Vsr.Message.Request
   alias Vsr.LogEntry
   alias VsrServer
 
@@ -38,43 +40,7 @@ defmodule VsrProtocolCorrectnessTest do
     {:ok, replica: replica, node_id: node_id}
   end
 
-  describe "PrepareOk routing with leader_id" do
-    test "PrepareOk uses leader_id from Prepare message when available", %{replica: replica} do
-      # This test verifies the structure and logic of PrepareOk routing
-      # We test the implementation by checking the send_prepare_ok function behavior
-
-      state = VsrServer.dump(replica)
-
-      # Test case 1: Prepare with leader_id should use that leader_id
-      prepare_with_leader = %Prepare{
-        view: state.view_number,
-        op_number: 1,
-        operation: {:test_op, "data"},
-        commit_number: 0,
-        from: self(),
-        leader_id: :specific_leader
-      }
-
-      # Test case 2: Prepare without leader_id should fall back to computed primary
-      prepare_without_leader = %Prepare{
-        view: state.view_number,
-        op_number: 2,
-        operation: {:test_op, "data2"},
-        commit_number: 0,
-        from: self(),
-        leader_id: nil
-      }
-
-      # We can't easily test the actual send without mocking, but we can verify
-      # the structure is correct and the implementation is in place
-      assert prepare_with_leader.leader_id == :specific_leader
-      assert prepare_without_leader.leader_id == nil
-
-      # The implementation in send_prepare_ok should use:
-      # leader_node = prepare.leader_id || primary(state)
-      assert true
-    end
-
+  describe "Normal operation (§5)" do
     test "a Prepare of a later view starts state transfer instead of being accepted", %{
       replica: replica
     } do
@@ -88,9 +54,9 @@ defmodule VsrProtocolCorrectnessTest do
            view: higher_view,
            op_number: 1,
            operation: {:test_op, "data"},
-           commit_number: 0,
-           from: self(),
-           leader_id: self()
+           client_id: self(),
+           request_number: 1,
+           commit_number: 0
          }}
       )
 
@@ -104,59 +70,25 @@ defmodule VsrProtocolCorrectnessTest do
     end
   end
 
-  describe "Heartbeat view validation" do
-    test "Heartbeat messages include view and leader_id", %{replica: replica} do
-      # Stop the original replica and start a new one as primary
-      GenServer.stop(replica)
-
-      # Create a new replica as primary (view 0, normal status)
+  describe "Heartbeat (§5.6)" do
+    test "an idle primary sends COMMIT as its heartbeat" do
       unique_id = System.unique_integer([:positive])
-      node_id = :"test_node_#{unique_id}"
+      [primary_id, backup_id, other_id] = for n <- 1..3, do: :"hb#{n}_#{unique_id}"
+      Process.register(self(), backup_id)
+      other = spawn_link(fn -> Process.sleep(:infinity) end)
+      Process.register(other, other_id)
 
-      {:ok, primary_replica} =
+      {:ok, primary} =
         Vsr.ListKv.start_link(
-          node_id: node_id,
-          cluster_size: 1,
-          replicas: [],
-          view_number: 0,
-          status: :normal
+          node_id: primary_id,
+          cluster_size: 3,
+          replicas: [backup_id, other_id],
+          heartbeat_interval: :infinity
         )
 
-      # Trigger a heartbeat
-      send(primary_replica, :"$vsr_heartbeat_tick")
-
-      # Wait for processing
-      :timer.sleep(50)
-
-      # In a full implementation, we'd capture the broadcast_to_replicas calls
-      # and verify that Heartbeat messages contain view and leader_id
-      # Placeholder - full implementation would capture heartbeat sends
-      assert true
-
-      # Cleanup
-      GenServer.stop(primary_replica)
-    end
-
-    test "stale heartbeat messages are ignored based on view", %{replica: replica} do
-      state = VsrServer.dump(replica)
-      current_view = state.view_number
-
-      # Create a heartbeat from an old view
-      stale_heartbeat = %Heartbeat{
-        view: current_view - 1,
-        leader_id: :old_leader
-      }
-
-      # Send stale heartbeat
-      send(replica, {:"$vsr", stale_heartbeat})
-
-      # Wait for processing
-      :timer.sleep(50)
-
-      # Verify that primary inactivity timer wasn't reset
-      # (would need timer tracking in full implementation)
-      new_state = VsrServer.dump(replica)
-      assert new_state.view_number == current_view
+      send(primary, :"$vsr_heartbeat_tick")
+      assert_receive {:"$vsr", %Commit{view: 0, commit_number: 0}}
+      GenServer.stop(primary)
     end
   end
 
@@ -231,13 +163,15 @@ defmodule VsrProtocolCorrectnessTest do
           view: state.view_number,
           op_number: 1,
           operation: {:write, "key1", "data1"},
-          sender_id: self()
+          client_id: self(),
+          request_number: 1
         },
         %LogEntry{
           view: state.view_number,
           op_number: 2,
           operation: {:write, "key2", "data2"},
-          sender_id: self()
+          client_id: self(),
+          request_number: 1
         }
       ]
 
@@ -287,7 +221,8 @@ defmodule VsrProtocolCorrectnessTest do
           view: 0,
           op_number: 1,
           operation: {:test_op, "committed_data"},
-          sender_id: {self(), make_ref()}
+          client_id: self(),
+          request_number: 1
         }
       ]
 
@@ -326,7 +261,13 @@ defmodule VsrProtocolCorrectnessTest do
 
       entries =
         for n <- 1..2 do
-          %LogEntry{view: 0, op_number: n, operation: {:write, "k#{n}", n}, sender_id: nil}
+          %LogEntry{
+            view: 0,
+            op_number: n,
+            operation: {:write, "k#{n}", n},
+            client_id: :c,
+            request_number: n
+          }
         end
 
       send(
@@ -351,7 +292,14 @@ defmodule VsrProtocolCorrectnessTest do
       replica: replica
     } do
       state = VsrServer.dump(replica)
-      entry = %LogEntry{view: 0, op_number: 2, operation: {:write, "k", 1}, sender_id: nil}
+
+      entry = %LogEntry{
+        view: 0,
+        op_number: 2,
+        operation: {:write, "k", 1},
+        client_id: :c,
+        request_number: 2
+      }
 
       # Another view.
       send(
@@ -385,180 +333,82 @@ defmodule VsrProtocolCorrectnessTest do
     end
   end
 
-  describe "Client deduplication" do
-    test "operations include client_id and request_id", %{replica: replica} do
-      # Test that client operations properly store deduplication info
-      _state = VsrServer.dump(replica)
+  describe "Requests and the client table (§5.1, §5.2, §5.4)" do
+    test "the primary executes a request and replies with its view and request number", %{
+      replica: replica
+    } do
+      VsrServer.vsr_send(replica, request({:test_op, "data"}, 1))
 
-      # Create a client request with proper deduplication fields
-      operation = {:test_op, "some_data"}
-      client_id = "test_client_123"
-      request_id = 42
+      assert_receive {:"$vsr_reply",
+                      %Reply{view: 0, request_number: 1, result: {:ok, "test_result_data"}}}
 
-      from = %{client_id: client_id, request_id: request_id, reply_to: self()}
-
-      # Send the request - this should store the request info for deduplication
-      GenServer.call(replica, {:client_request, from, operation})
-
-      # Wait for processing
-      :timer.sleep(100)
-
-      # Verify client table was updated
-      final_state = VsrServer.dump(replica)
-      assert Map.has_key?(final_state.client_table, client_id)
-
-      assert {:cached, ^request_id, _} = final_state.client_table[client_id]
+      client_id = self()
+      assert %{^client_id => {1, {:executed, _}}} = VsrServer.dump(replica).client_table
     end
 
-    test "duplicate requests return cached results without re-execution", %{replica: replica} do
-      # Test the core deduplication behavior
-      _state = VsrServer.dump(replica)
+    test "a re-sent executed request gets its recorded reply without running again", %{
+      replica: replica
+    } do
+      VsrServer.vsr_send(replica, request(:increment_counter, 1))
+      assert_receive {:"$vsr_reply", %Reply{request_number: 1, result: {:ok, 1}}}
 
-      operation = :increment_counter
-      client_id = "test_client_456"
-      request_id = 100
+      VsrServer.vsr_send(replica, request(:increment_counter, 1))
+      assert_receive {:"$vsr_reply", %Reply{request_number: 1, result: {:ok, 1}}}
 
-      from = %{client_id: client_id, request_id: request_id, reply_to: self()}
-
-      # Send first request
-      result1 = GenServer.call(replica, {:client_request, from, operation})
-
-      # Wait for first operation to complete and be cached
-      :timer.sleep(100)
-
-      # Send duplicate request (same client_id and request_id)
-      result2 = GenServer.call(replica, {:client_request, from, operation})
-
-      # Results should be identical (cached response)
-      assert result1 == result2
-
-      # Verify the operation was only executed once by checking internal state
-      # (This would be implementation-specific based on the operation type)
-      final_state = VsrServer.dump(replica)
-      assert {:cached, ^request_id, {:ok, 1}} = final_state.client_table[client_id]
+      assert VsrServer.dump(replica).op_number == 1
     end
 
-    test "newer requests from same client are processed", %{replica: replica} do
-      # Test that higher request_ids from same client are processed
-      operation = {:test_op, "data"}
-      client_id = "test_client_789"
+    test "a later request from the same client is executed", %{replica: replica} do
+      VsrServer.vsr_send(replica, request(:increment_counter, 1))
+      assert_receive {:"$vsr_reply", %Reply{request_number: 1, result: {:ok, 1}}}
 
-      from1 = %{client_id: client_id, request_id: 50, reply_to: self()}
-      # Higher ID
-      from2 = %{client_id: client_id, request_id: 51, reply_to: self()}
-
-      # Send first request
-      result1 = GenServer.call(replica, {:client_request, from1, operation})
-      :timer.sleep(100)
-
-      # Send newer request - should be processed
-      result2 = GenServer.call(replica, {:client_request, from2, operation})
-
-      # Both should succeed and return the expected test result
-      assert result1 == {:ok, "test_result_data"}
-      assert result2 == {:ok, "test_result_data"}
-
-      # Verify client table reflects the newer request
-      final_state = VsrServer.dump(replica)
-      assert {:cached, 51, _} = final_state.client_table[client_id]
+      VsrServer.vsr_send(replica, request(:increment_counter, 2))
+      assert_receive {:"$vsr_reply", %Reply{request_number: 2, result: {:ok, 2}}}
     end
 
-    test "older requests from same client are dropped without reply", %{replica: replica} do
-      # Test that lower request_ids are dropped (per VSR protocol correctness)
-      operation = {:test_op, "data"}
-      client_id = "test_client_999"
+    test "an older request from the same client is dropped without a reply", %{
+      replica: replica
+    } do
+      VsrServer.vsr_send(replica, request(:increment_counter, 5))
+      assert_receive {:"$vsr_reply", %Reply{request_number: 5}}
 
-      from1 = %{client_id: client_id, request_id: 100, reply_to: self()}
-      # Lower ID
-      from2 = %{client_id: client_id, request_id: 99, reply_to: self()}
-
-      # Send first request
-      _result1 = GenServer.call(replica, {:client_request, from1, operation})
-      :timer.sleep(100)
-
-      # Send older request - should be dropped without reply (timeout expected)
-      assert catch_exit(GenServer.call(replica, {:client_request, from2, operation}, 1000)) ==
-               {:timeout,
-                {GenServer, :call, [replica, {:client_request, from2, operation}, 1000]}}
-
-      # Verify client table still reflects the newer request
-      final_state = VsrServer.dump(replica)
-      assert {:cached, 100, _} = final_state.client_table[client_id]
+      VsrServer.vsr_send(replica, request(:increment_counter, 4))
+      # dump/1 is a call, so it is answered after the REQUEST is handled.
+      assert VsrServer.dump(replica).op_number == 1
+      refute_received {:"$vsr_reply", _}
     end
 
-    test "client table survives leader changes", %{replica: replica} do
-      # Test that after a view change, the new primary can still deduplicate
-      operation = {:test_op, "persistent_data"}
-      client_id = "persistent_client"
-      request_id = 200
+    test "different clients may use the same request number", %{replica: replica} do
+      VsrServer.vsr_send(replica, request(:increment_counter, 1, :client_a))
+      VsrServer.vsr_send(replica, request(:increment_counter, 1, :client_b))
 
-      from = %{client_id: client_id, request_id: request_id, reply_to: self()}
+      table = VsrServer.dump(replica).client_table
+      assert {1, {:executed, {:ok, 1}}} = table[:client_a]
+      assert {1, {:executed, {:ok, 2}}} = table[:client_b]
+    end
 
-      # Send request to current primary
-      result1 = GenServer.call(replica, {:client_request, from, operation})
-      :timer.sleep(100)
-
-      # Get the current state including client table
-      state = VsrServer.dump(replica)
-      GenServer.stop(replica)
-
-      # Create a new primary with incremented view to simulate view change
-      # In a real system, the client table would be preserved across view changes
+    test "a backup ignores requests" do
       unique_id = System.unique_integer([:positive])
-      node_id = :"test_node_#{unique_id}"
 
-      # Create new server with preserved client table from view change
-      {:ok, new_primary} =
+      # In view 0 the primary is the first node id in Erlang term order.
+      {:ok, backup} =
         Vsr.ListKv.start_link(
-          node_id: node_id,
-          cluster_size: 1,
-          replicas: [],
-          view_number: state.view_number + 1,
-          # Preserve client state
-          client_table: state.client_table
+          node_id: :"z_#{unique_id}",
+          cluster_size: 3,
+          replicas: [:"a_#{unique_id}", :"b_#{unique_id}"],
+          primary_inactivity_timeout: :infinity
         )
 
-      :timer.sleep(100)
+      VsrServer.vsr_send(backup, request({:write, "k", "v"}, 1))
 
-      # Send the same request again - should be deduplicated even after view change
-      result2 = GenServer.call(new_primary, {:client_request, from, operation})
-
-      # Should return the same cached result
-      assert result1 == result2
-
-      # Verify client table persisted through view change
-      final_state = VsrServer.dump(new_primary)
-      assert Map.has_key?(final_state.client_table, client_id)
-
-      # Cleanup
-      GenServer.stop(new_primary)
-    end
-
-    test "different clients can use same request_id", %{replica: replica} do
-      # Test that request_id collision across different clients is fine
-      operation = {:test_op, "data"}
-      # Same ID for both clients
-      request_id = 42
-
-      client1_from = %{client_id: "client_A", request_id: request_id, reply_to: self()}
-      client2_from = %{client_id: "client_B", request_id: request_id, reply_to: self()}
-
-      # Both requests should be processed independently
-      result1 = GenServer.call(replica, {:client_request, client1_from, operation})
-      result2 = GenServer.call(replica, {:client_request, client2_from, operation})
-
-      assert result1 == {:ok, "test_result_data"}
-      assert result2 == {:ok, "test_result_data"}
-
-      # Verify both clients are tracked separately
-      final_state = VsrServer.dump(replica)
-      assert Map.has_key?(final_state.client_table, "client_A")
-      assert Map.has_key?(final_state.client_table, "client_B")
-
-      assert {:cached, ^request_id, ^result1} = final_state.client_table["client_A"]
-      assert {:cached, ^request_id, ^result2} = final_state.client_table["client_B"]
+      assert VsrServer.dump(backup).op_number == 0
+      refute_received {:"$vsr_reply", _}
+      GenServer.stop(backup)
     end
   end
+
+  defp request(operation, request_number, client_id \\ self()),
+    do: %Request{operation: operation, client_id: client_id, request_number: request_number}
 
   describe "Quorum calculations" do
     test "has_quorum?/1 reflects actual connectivity", %{replica: replica} do
@@ -575,8 +425,7 @@ defmodule VsrProtocolCorrectnessTest do
       # which internally use has_quorum? checks
 
       # In single-node mode, client requests should succeed (has quorum)
-      result = GenServer.call(replica, {:client_request, {:write, "test_key", "test_value"}})
-      assert result == :ok
+      assert :ok == Vsr.ListKv.write(replica, "test_key", "test_value")
 
       # Verify the operation was applied
       data = GenServer.call(replica, :get_data)

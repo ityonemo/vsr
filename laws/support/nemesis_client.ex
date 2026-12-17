@@ -8,11 +8,16 @@ defmodule Vsr.Laws.NemesisClient do
     * `:timeouts` — the replicas whose primary-inactivity timeout it may fire
     * `:restarts` — the replicas it may crash and restart
     * `:writes` — whether it sends writes (default `true`)
+    * `:targets` — the replicas it may send a write to (default `[:r0, :r1]`,
+      the primaries of views 0 and 1)
 
   Each turn it does one of:
 
-    * send a write of `:x` or `:y` to the key `:k`, to `:r0` (the primary of
-      view 0; a later primary gets it forwarded)
+    * send a write of `:x` or `:y` to the key `:k`, to one replica in
+      `:targets`. A client sends to the primary it believes current and, with
+      no timely reply, to every replica (SPECIFICATION.md §5.7); with a
+      network that may lose messages, sending to any one replica is one of
+      the ways that goes. Replicas other than the primary ignore it.
     * fire the primary-inactivity timeout of one replica in `:timeouts`. This
       delivers the timer's message at an arbitrary point of the run, as a
       timer that expires early would (CONFORMANCE.md §0.2, "Clocks and
@@ -29,6 +34,7 @@ defmodule Vsr.Laws.NemesisClient do
   use Lynx.Client
 
   alias Vsr.LawKv
+  alias Vsr.Message.Request
 
   def init(servers, opts) do
     Enum.each(servers, fn {_name, pid} -> :ok = LawKv.install_peers(pid, servers) end)
@@ -38,6 +44,7 @@ defmodule Vsr.Laws.NemesisClient do
       timeouts: Keyword.get(opts, :timeouts, []),
       restarts: Keyword.get(opts, :restarts, []),
       writes: Keyword.get(opts, :writes, true),
+      targets: Keyword.get(opts, :targets, [:r0, :r1]),
       request_number: 0,
       replies: []
     }
@@ -57,16 +64,15 @@ defmodule Vsr.Laws.NemesisClient do
     client = %{client | request_number: request_number}
 
     try do
-      reply =
-        LawKv.request(
-          Map.fetch!(client.servers, :r0),
-          self(),
-          request_number,
-          {:write, :k, value},
-          1000
-        )
+      request = %Request{
+        operation: {:write, :k, value},
+        client_id: self(),
+        request_number: request_number
+      }
 
-      %{client | replies: [{request_number, reply} | client.replies]}
+      target = Map.fetch!(client.servers, Lynx.Client.choose(client.targets))
+      reply = LawKv.request(target, request, 1000)
+      %{client | replies: [{request_number, reply.result} | client.replies]}
     catch
       :exit, _ -> client
     end

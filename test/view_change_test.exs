@@ -273,7 +273,8 @@ defmodule ViewChangeTest do
             view: 0,
             op_number: op_number,
             operation: {:write, "k#{op_number}", op_number},
-            sender_id: nil
+            client_id: :c,
+            request_number: op_number
           }
         end
 
@@ -304,7 +305,8 @@ defmodule ViewChangeTest do
           view: 0,
           op_number: op_number,
           operation: {:write, "k", op_number},
-          sender_id: nil
+          client_id: :c,
+          request_number: op_number
         }
       end
 

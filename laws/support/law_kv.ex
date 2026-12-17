@@ -24,9 +24,21 @@ defmodule Vsr.LawKv do
     * `:law_log` — the log, durable by substitution, which `init/1` starts
       from after a restart
     * `:law_peers` — the peer map, which is configuration
+    * `:law_waiters` — the clients waiting for a REPLY from this replica
+
+  ## Clients
+
+  A Lynx client cannot receive messages other than call replies, so this
+  module is the clients' transport. `request/3` calls a replica, which sends
+  the REQUEST to itself as a VSR message and records the caller. When the
+  replica, as primary, sends a REPLY to that client, `send_reply/3` answers
+  the call. A replica that is not the primary ignores the REQUEST, so the
+  call is never answered.
   """
 
   use VsrServer
+
+  alias Vsr.Message.Request
 
   defstruct data: %{}, peers: %{}
 
@@ -39,16 +51,11 @@ defmodule Vsr.LawKv do
   def install_peers(server, peers), do: GenServer.call(server, {:install_peers, peers}, :infinity)
 
   @doc """
-  Sends a client request with client id and request number, and waits for
-  the reply, by default indefinitely.
+  Sends REQUEST to a replica and waits for its REPLY, by default
+  indefinitely.
   """
-  def request(server, client_id, request_number, operation, timeout \\ :infinity) do
-    GenServer.call(
-      server,
-      {:client_request, %{client_id: client_id, request_id: request_number}, operation},
-      timeout
-    )
-  end
+  def request(server, %Request{} = request, timeout \\ :infinity),
+    do: GenServer.call(server, {:law_request, request}, timeout)
 
   @doc """
   The sequential specification of the service: applies one operation to the
@@ -81,8 +88,12 @@ defmodule Vsr.LawKv do
     {:reply, :ok, %{state | peers: peers}}
   end
 
-  def handle_call({:client_request, client_info, operation}, from, state),
-    do: {:noreply, state, {:client_request, :maps.put(:reply_to, from, client_info), operation}}
+  def handle_call({:law_request, request}, from, state) do
+    waiter = {request.client_id, request.request_number, from}
+    Process.put(:law_waiters, [waiter | Process.get(:law_waiters, [])])
+    send(self(), {:"$vsr", request})
+    {:noreply, state}
+  end
 
   def handle_commit(operation, state) do
     {data, result} = apply_operation(state.data, operation)
@@ -98,7 +109,18 @@ defmodule Vsr.LawKv do
 
   def load_state(_state), do: Process.get(:law_disk)
 
-  def send_reply(%{reply_to: reply_to}, reply, _vsr_state), do: GenServer.reply(reply_to, reply)
+  def send_reply(client_id, reply, _vsr_state),
+    do: Process.put(:law_waiters, answer(Process.get(:law_waiters, []), client_id, reply))
+
+  defp answer([], _client_id, _reply), do: []
+
+  defp answer([{client_id, request_number, from} | rest], client_id, reply)
+       when request_number == reply.request_number do
+    GenServer.reply(from, reply)
+    answer(rest, client_id, reply)
+  end
+
+  defp answer([waiter | rest], client_id, reply), do: [waiter | answer(rest, client_id, reply)]
 
   def get_state(state), do: state.data
   def set_state(state, data), do: %{state | data: data}

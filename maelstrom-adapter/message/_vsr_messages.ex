@@ -39,15 +39,6 @@ defimpl JSON.Encoder, for: Vsr.Message.StartViewChange do
   end
 end
 
-defimpl JSON.Encoder, for: Vsr.Message.StartViewChangeAck do
-  def encode(%Vsr.Message.StartViewChangeAck{} = ack, opts) do
-    ack
-    |> Map.from_struct()
-    |> Map.put("type", "start_view_change_ack")
-    |> JSON.Encoder.encode(opts)
-  end
-end
-
 defimpl JSON.Encoder, for: Vsr.Message.DoViewChange do
   def encode(%Vsr.Message.DoViewChange{} = do_view_change, opts) do
     do_view_change
@@ -62,15 +53,6 @@ defimpl JSON.Encoder, for: Vsr.Message.StartView do
     start_view
     |> Map.from_struct()
     |> Map.put("type", "start_view")
-    |> JSON.Encoder.encode(opts)
-  end
-end
-
-defimpl JSON.Encoder, for: Vsr.Message.ViewChangeOk do
-  def encode(%Vsr.Message.ViewChangeOk{} = view_change_ok, opts) do
-    view_change_ok
-    |> Map.from_struct()
-    |> Map.put("type", "view_change_ok")
     |> JSON.Encoder.encode(opts)
   end
 end
@@ -94,22 +76,14 @@ defimpl JSON.Encoder, for: Vsr.Message.NewState do
   end
 end
 
-# Client Messages  
-defimpl JSON.Encoder, for: Vsr.Message.ClientRequest do
-  def encode(%Vsr.Message.ClientRequest{} = client_request, opts) do
-    client_request
+# Client Messages
+defimpl JSON.Encoder, for: Vsr.Message.Request do
+  def encode(%Vsr.Message.Request{} = request, opts) do
+    request
     |> Map.from_struct()
-    |> Map.put("type", "client_request")
+    |> Map.put("type", "request")
     |> JSON.Encoder.encode(opts)
   end
 end
 
 # Control Messages
-defimpl JSON.Encoder, for: Vsr.Message.Heartbeat do
-  def encode(%Vsr.Message.Heartbeat{} = heartbeat, opts) do
-    heartbeat
-    |> Map.from_struct()
-    |> Map.put("type", "heartbeat")
-    |> JSON.Encoder.encode(opts)
-  end
-end

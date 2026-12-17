@@ -7,6 +7,20 @@ defmodule MaelstromKv do
   - Maelstrom JSON message protocol over STDIN/STDOUT
   - DETS-based durable log storage, and durable replica state (SPECIFICATION.md §8)
   - Key-value operations (read, write, cas)
+
+  ## Client proxies
+
+  A Maelstrom client sends each read, write or cas to some node and waits for
+  that node to answer. The node hosts a `Vsr.Client` proxy (SPECIFICATION.md
+  §5.7) for every Maelstrom client it hears from: the proxy sends REQUEST to
+  the primary, re-sends to all replicas on timeout, and the node answers the
+  Maelstrom client when the proxy's REPLY arrives.
+
+  A proxy's client id is `[node_id, maelstrom_client, incarnation]`. The
+  primary sends REPLY to that node (`Maelstrom.Message.ClientReply`) unless it
+  is the node itself. The incarnation is fixed when the node process starts,
+  so a restarted node's proxies are new clients and their request numbers
+  start afresh without colliding with the old ones (§8.1).
   """
 
   use VsrServer
@@ -19,19 +33,21 @@ defmodule MaelstromKv do
   alias Maelstrom.Message.Read
   alias Maelstrom.Message.Write
   alias Maelstrom.Message.Cas
-  alias Maelstrom.Message.ForwardedReply
+  alias Maelstrom.Message.ClientReply
 
   defstruct [
-    :from_table,
     :state_table,
+    :incarnation,
     dets_root: ".",
     data: %{},
+    proxies: %{},
     msg_id_counter: 0
   ]
 
   @type state :: %__MODULE__{
-          from_table: :ets.tid() | nil,
           state_table: atom() | nil,
+          incarnation: integer(),
+          proxies: %{String.t() => pid()},
           data: %{term() => term()},
           msg_id_counter: non_neg_integer(),
           dets_root: Path.t()
@@ -44,10 +60,9 @@ defmodule MaelstromKv do
 
   # VsrServer callbacks
   def init(opts) do
-    # Create ETS table for GenServer.from translation (private, store reference)
-    from_table_ref = :ets.new(__MODULE__, [:set, :private])
     dets_opts = Keyword.take(opts, [:dets_root])
-    inner_state = struct!(__MODULE__, [from_table: from_table_ref] ++ dets_opts)
+    incarnation = System.system_time(:nanosecond)
+    inner_state = struct!(__MODULE__, [incarnation: incarnation] ++ dets_opts)
     # Return VSR-compatible init tuple without a log.  Log will be set on init.
     {:ok, inner_state}
   end
@@ -153,32 +168,63 @@ defmodule MaelstromKv do
     {:reply, %{msg_id: new_msg_id}, %{state | msg_id_counter: new_msg_id}}
   end
 
-  defp request_with(value, from, state) do
-    from_hash = push_from(state, from)
-    # Get node_id from VsrServer (not stored in MaelstromKv state)
-    node_id = VsrServer.node_id(self())
-    encoded_from = %{"node" => node_id, "from" => from_hash}
-    {:client_request, encoded_from, value}
+  # The node's proxy for a Maelstrom client sends the request; a task waits
+  # for its REPLY, so the replica is not blocked meanwhile.
+  defp proxy_request(operation, maelstrom_client, from, state) do
+    {proxy, state} = fetch_proxy(maelstrom_client, state)
+    Task.start(fn -> GenServer.reply(from, Vsr.Client.request(proxy, operation)) end)
+    {:noreply, state}
   end
 
-  defp do_read(%{key: key}, from, state) do
-    {:noreply, state, request_with(["read", key], from, state)}
+  defp fetch_proxy(maelstrom_client, state) do
+    case Map.fetch(state.proxies, maelstrom_client) do
+      {:ok, proxy} ->
+        {proxy, state}
+
+      :error ->
+        node_id = VsrServer.node_id()
+        replica = self()
+
+        {:ok, proxy} =
+          Vsr.Client.start_link(
+            replicas: VsrServer.configuration(),
+            client_id: [node_id, maelstrom_client, state.incarnation],
+            send: &send_request(&1, &2, node_id, replica)
+          )
+
+        {proxy, %{state | proxies: Map.put(state.proxies, maelstrom_client, proxy)}}
+    end
   end
 
-  defp do_write(%{key: key, value: value}, from, state) do
-    {:noreply, state, request_with(["write", key, value], from, state)}
+  defp send_request(node_id, request, node_id, replica), do: VsrServer.vsr_send(replica, request)
+
+  defp send_request(dest_node_id, request, node_id, _replica) do
+    node_id
+    |> Message.new(dest_node_id, request)
+    |> JSON.encode!()
+    |> IO.puts()
   end
 
-  defp do_cas(%{key: key, from: cas_from, to: to}, from, state) do
-    {:noreply, state, request_with(["cas", key, cas_from, to], from, state)}
-  end
+  defp do_read(%{key: key}, maelstrom_client, from, state),
+    do: proxy_request(["read", key], maelstrom_client, from, state)
 
-  defp do_forwarded_reply(%{from_hash: from_hash} = forwarded_reply, _from, state) do
-    # Decode the base64 encoded reply back to Erlang term
-    decoded_reply = ForwardedReply.decode_reply(forwarded_reply)
-    # Get the from_tuple from our ETS table and reply
-    local_reply(state, from_hash, decoded_reply)
+  defp do_write(%{key: key, value: value}, maelstrom_client, from, state),
+    do: proxy_request(["write", key, value], maelstrom_client, from, state)
+
+  defp do_cas(%{key: key, from: cas_from, to: to}, maelstrom_client, from, state),
+    do: proxy_request(["cas", key, cas_from, to], maelstrom_client, from, state)
+
+  defp do_client_reply(%ClientReply{client_id: client_id} = client_reply, _from, state) do
+    deliver_reply(client_id, ClientReply.reply(client_reply), state)
     {:reply, :ok, state}
+  end
+
+  # A REPLY for a proxy of an earlier incarnation of this node has no proxy to go to.
+  defp deliver_reply([_node_id, maelstrom_client, incarnation], reply, state) do
+    with ^incarnation <- state.incarnation,
+         {:ok, proxy} <- Map.fetch(state.proxies, maelstrom_client) do
+      send(proxy, {:"$vsr_reply", reply})
+    end
   end
 
   defp read_impl(key, state) do
@@ -206,12 +252,13 @@ defmodule MaelstromKv do
     end
   end
 
-  def send_reply(%{"node" => node_id, "from" => from_hash}, reply, state) do
+  # REPLY goes to the node hosting the client's proxy.
+  def send_reply([node_id | _] = client_id, reply, state) do
     if node_id == VsrServer.node_id() do
-      local_reply(state, from_hash, reply)
+      deliver_reply(client_id, reply, state)
     else
       VsrServer.node_id()
-      |> Message.new(node_id, %ForwardedReply{from_hash: from_hash, reply: reply})
+      |> Message.new(node_id, ClientReply.new(client_id, reply))
       |> JSON.encode!()
       |> IO.puts()
     end
@@ -289,31 +336,6 @@ defmodule MaelstromKv do
     log
   end
 
-  # ETS translation layer for GenServer.from ↔ {node_id, from_hash} mapping
-
-  @doc """
-  Store a GenServer.from tuple in ETS and return a hash for Maelstrom transmission.
-  """
-  def push_from(state, from_tuple) do
-    from_hash = :erlang.phash2(from_tuple)
-    :ets.insert(state.from_table, {from_hash, from_tuple})
-    from_hash
-  end
-
-  @doc """
-  Retrieve a GenServer.from tuple from ETS using the hash.
-  """
-  def local_reply(%{from_table: from_table}, from_hash, reply) do
-    case :ets.lookup(from_table, from_hash) do
-      [{^from_hash, from}] ->
-        :ets.delete(from_table, from_hash)
-        GenServer.reply(from, reply)
-
-      [] ->
-        Logger.error("reply failed, could not find hash #{from_hash}")
-    end
-  end
-
   ## ROUTER
 
   # VSR commit handler for Maelstrom operations
@@ -337,16 +359,16 @@ defmodule MaelstromKv do
         do_echo(echo, from, state)
 
       %Read{} = read ->
-        do_read(read, from, state)
+        do_read(read, message.src, from, state)
 
       %Write{} = write ->
-        do_write(write, from, state)
+        do_write(write, message.src, from, state)
 
       %Cas{} = cas ->
-        do_cas(cas, from, state)
+        do_cas(cas, message.src, from, state)
 
-      %ForwardedReply{} = forwarded_reply ->
-        do_forwarded_reply(forwarded_reply, from, state)
+      %ClientReply{} = client_reply ->
+        do_client_reply(client_reply, from, state)
     end
   end
 end

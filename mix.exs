@@ -50,10 +50,11 @@ defmodule Vsr.MixProject do
         "TELEMETRY_EVENTS.md"
       ],
       groups_for_modules: [
-        "Core": [VsrServer],
+        "Core": [VsrServer, Vsr.Client, Vsr.Configuration],
         "Messages": [
           Vsr.Message,
-          Vsr.Message.ClientRequest,
+          Vsr.Message.Request,
+          Vsr.Message.Reply,
           Vsr.Message.Prepare,
           Vsr.Message.PrepareOk,
           Vsr.Message.Commit,
@@ -61,8 +62,7 @@ defmodule Vsr.MixProject do
           Vsr.Message.DoViewChange,
           Vsr.Message.StartView,
           Vsr.Message.GetState,
-          Vsr.Message.NewState,
-          Vsr.Message.Heartbeat
+          Vsr.Message.NewState
         ],
         "Support": [Vsr.LogEntry, Vsr.Telemetry]
       ]

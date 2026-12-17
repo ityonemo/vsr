@@ -1,22 +1,22 @@
 defmodule Vsr.LogEntry do
   @moduledoc """
-  Represents a single entry in the VSR log.
+  A single entry in the VSR log: the client's request (SPECIFICATION.md §3)
+  and the viewstamp it was assigned.
 
-  Each entry contains the essential information needed for VSR consensus:
-  - view: The view number when this operation was prepared
-  - op_number: The operation number (sequence position in log)
-  - operation: The actual operation to be applied
-  - sender_id: ID of the client that sent this operation (for deduplication)
+  - view: The view in which the op-number was assigned
+  - op_number: The operation number (position in the log)
+  - operation, client_id, request_number: the REQUEST `op, c, s`
   """
 
   @derive JSON.Encoder
-  @enforce_keys [:view, :op_number, :operation, :sender_id]
+  @enforce_keys [:view, :op_number, :operation, :client_id, :request_number]
   defstruct @enforce_keys
 
   @type t :: %__MODULE__{
           view: non_neg_integer(),
           op_number: non_neg_integer(),
           operation: term(),
-          sender_id: term()
+          client_id: term(),
+          request_number: non_neg_integer()
         }
 end

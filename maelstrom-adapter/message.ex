@@ -14,7 +14,7 @@ defmodule Maelstrom.Message do
   alias Maelstrom.Message.Write
   alias Maelstrom.Message.Cas
   alias Maelstrom.Message.Error
-  alias Maelstrom.Message.ForwardedReply
+  alias Maelstrom.Message.ClientReply
 
   @type node_id :: String.t()
   @type msg_id :: non_neg_integer()
@@ -37,7 +37,7 @@ defmodule Maelstrom.Message do
           | Cas.t()
           | Cas.Ok.t()
           | Error.t()
-          | ForwardedReply.t()
+          | ClientReply.t()
           | Vsr.message()
 
   @derive [JSON.Encoder]
@@ -82,7 +82,7 @@ defmodule Maelstrom.Message.Types do
   alias Maelstrom.Message.Write
   alias Maelstrom.Message.Cas
   alias Maelstrom.Message.Error
-  alias Maelstrom.Message.ForwardedReply
+  alias Maelstrom.Message.ClientReply
 
   # Compile-time mapping of message type strings to modules
   @vsr_messages %{
@@ -91,14 +91,11 @@ defmodule Maelstrom.Message.Types do
     "prepare_ok" => Vsr.Message.PrepareOk,
     "commit" => Vsr.Message.Commit,
     "start_view_change" => Vsr.Message.StartViewChange,
-    "start_view_change_ack" => Vsr.Message.StartViewChangeAck,
     "do_view_change" => Vsr.Message.DoViewChange,
     "start_view" => Vsr.Message.StartView,
-    "view_change_ok" => Vsr.Message.ViewChangeOk,
     "get_state" => Vsr.Message.GetState,
     "new_state" => Vsr.Message.NewState,
-    "client_request" => Vsr.Message.ClientRequest,
-    "heartbeat" => Vsr.Message.Heartbeat
+    "request" => Vsr.Message.Request
   }
 
   @maelstrom_messages Map.new(
@@ -109,7 +106,7 @@ defmodule Maelstrom.Message.Types do
                           Write,
                           Cas,
                           Error,
-                          ForwardedReply
+                          ClientReply
                         ],
                         &{"#{&1.__struct__().type}", &1}
                       )
@@ -130,8 +127,11 @@ defmodule Maelstrom.Message.Types do
   require Logger
 
   # Convert JSON map to appropriate body struct
-  def body_from_json_map(%{"type" => "new_state"} = body) do
-    Vsr.Message.NewState
+  # Messages that carry a log: its entries arrive as JSON objects.
+  def body_from_json_map(%{"type" => type} = body)
+      when type in ["new_state", "do_view_change", "start_view"] do
+    @vsr_messages
+    |> Map.fetch!(type)
     |> body_from_json_map(body)
     |> Map.update!(:log, &reify_log/1)
   end
@@ -156,7 +156,8 @@ defmodule Maelstrom.Message.Types do
         view: Map.fetch!(entry, "view"),
         op_number: Map.fetch!(entry, "op_number"),
         operation: Map.fetch!(entry, "operation"),
-        sender_id: Map.fetch!(entry, "sender_id")
+        client_id: Map.fetch!(entry, "client_id"),
+        request_number: Map.fetch!(entry, "request_number")
       }
     end)
   end

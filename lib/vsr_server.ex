@@ -61,13 +61,11 @@ defmodule VsrServer do
           {state, result}
       end
     end
-
-    @impl VsrServer
-    def send_reply(from, reply, state) do
-      # Send reply back to client
-      GenServer.reply(from, reply)
-    end
   end
+
+  # A client sends requests through a `Vsr.Client` proxy:
+  {:ok, client} = Vsr.Client.start_link(replicas: [:r1, :r2, :r3])
+  :ok = Vsr.Client.request(client, {:write, "key", "value"})
   ```
 
   ## State Machine Implementation
@@ -206,52 +204,25 @@ defmodule VsrServer do
   **Incoming** messages are delivered via `VsrServer.vsr_send/2` after your
   custom transport receives and deserializes them.
 
-  ## Client Request Handling
+  ## Clients
 
-  For client requests, use the `send_reply/3` callback to reply back to clients:
+  Clients talk to the group through `Vsr.Client`, the client proxy of the
+  specification (§5.7). A client sends `Vsr.Message.Request` to the primary;
+  backups ignore requests. The primary drops a request older than the
+  client's latest, re-sends the REPLY of the latest if it has executed, and
+  otherwise processes it.
+
+  When a request executes, the primary calls `send_reply/3` with the client
+  id and a `Vsr.Message.Reply`. The default sends `{:"$vsr_reply", reply}` to
+  the client id as a process or registered name, which is what `Vsr.Client`
+  expects. Override it when clients are reached some other way:
 
   ```elixir
   @impl VsrServer
-  def send_reply(from, reply, state) do
-    case from do
-      # Standard GenServer from tuple (Erlang distribution)
-      {pid, ref} when is_pid(pid) and is_reference(ref) ->
-        GenServer.reply(from, reply)
-
-      # Custom from (e.g., HTTP request context)
-      %{conn: conn, request_id: req_id} ->
-        send_http_response(conn, req_id, reply)
-
-      # JSON-RPC from
-      %{"node" => node_id, "from" => client_ref} ->
-        send_json_rpc_reply(node_id, client_ref, reply)
-    end
+  def send_reply(client_id, %Vsr.Message.Reply{} = reply, state) do
+    MyTransport.send(client_id, reply)
   end
   ```
-
-  ## Client Request Deduplication
-
-  VsrServer provides automatic deduplication for client requests using
-  `client_id` and `request_id`:
-
-  ```elixir
-  # In your client API
-  def write(vsr_pid, key, value) do
-    client_id = :my_client_1
-    request_id = System.unique_integer([:positive])
-
-    VsrServer.client_request(vsr_pid,
-      {:write, key, value},
-      client_id: client_id,
-      request_id: request_id
-    )
-  end
-  ```
-
-  Multiple identical requests (same `client_id` and `request_id`) will:
-  - Be processed once
-  - All waiting callers receive the same result
-  - Prevent duplicate operations
 
   ## Configuration Options
 
@@ -347,8 +318,8 @@ defmodule VsrServer do
     {:ok, replica3} = start_replica(:r3, 3)
 
     # Perform operation
-    result = VsrServer.client_request(replica1, {:write, "key", "value"})
-    assert result == :ok
+    {:ok, client} = Vsr.Client.start_link(replicas: [:r1, :r2, :r3])
+    assert :ok == Vsr.Client.request(client, {:write, "key", "value"})
 
     # Check state is replicated
     state1 = VsrServer.dump(replica1)
@@ -365,7 +336,9 @@ defmodule VsrServer do
   require Vsr.Telemetry
 
   alias Vsr.Telemetry
-  alias Vsr.Message.ClientRequest
+  alias Vsr.Configuration
+  alias Vsr.Message.Reply
+  alias Vsr.Message.Request
   alias Vsr.Message.Prepare
   alias Vsr.Message.PrepareOk
   alias Vsr.Message.Commit
@@ -374,7 +347,6 @@ defmodule VsrServer do
   alias Vsr.Message.StartView
   alias Vsr.Message.GetState
   alias Vsr.Message.NewState
-  alias Vsr.Message.Heartbeat
   alias Vsr.LogEntry
 
   defmacro __using__(opts) do
@@ -494,9 +466,17 @@ defmodule VsrServer do
       end
 
       @doc false
-      # the default implementation for send_reply uses GenServer.reply for standard Erlang distribution.
-      def send_reply(from, reply, _vsr_state) do
-        GenServer.reply(from, reply)
+      # the default implementation for send_reply sends the REPLY to the client id as a
+      # process or registered name, as `Vsr.Client` expects. A client that is gone loses it.
+      def send_reply(client_id, reply, _vsr_state) when is_pid(client_id) do
+        send(client_id, {:"$vsr_reply", reply})
+      end
+
+      def send_reply(client_id, reply, _vsr_state) do
+        case GenServer.whereis(client_id) do
+          nil -> :ok
+          pid -> send(pid, {:"$vsr_reply", reply})
+        end
       end
 
       @doc false
@@ -523,18 +503,6 @@ defmodule VsrServer do
   end
 
   # insert docs here.
-  @typedoc """
-  A client request that does not expect a reply.  This should be used sparingly, typically, it is
-  better to produce a synchronous reply, even if the response is just an `:ok` acknowledgement.
-  """
-  @type client_request_noreply :: {:client_request, term()}
-  @typedoc """
-  A client request that expects a reply.  The `from` parameter is typically a `GenServer.from()` term,
-  if the cluster communicates using Erlang distribution.  If it does not, you may encode the `from`
-  parameter in a way that is appropriate for the communication protocol used by the cluster.
-  """
-  @type client_request :: client_request_noreply | {:client_request, from :: term(), term()}
-
   @doc """
   Invoked when the server is started. `start_link/3` or `start/3` will
   block until it returns.
@@ -557,20 +525,17 @@ defmodule VsrServer do
             when state: term, log: term
 
   @doc """
-  Invoked to handle synchronous `call/3` messages.  Generally, initiating operations
-  on the state machine that VSR wraps should be done through this callback.
+  Invoked to handle synchronous `call/3` messages.
 
   See `c:GenServer.handle_call/3` for general information about this callback.
-
-  To initiate a VSR request, use the `:client_request` tuple.
+  Operations reach the state machine through `Vsr.Client`, not this callback.
   """
   @callback handle_call(request :: term, GenServer.from(), state :: term) ::
               {:reply, reply, new_state}
               | {:reply, reply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request_noreply}
+                 timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:stop, reason, reply, new_state}
               | {:stop, reason, new_state}
             when reply: term, new_state: term, reason: term
@@ -580,16 +545,12 @@ defmodule VsrServer do
 
   See `c:GenServer.handle_cast/2` for general information about this callback.
 
-  To initiate a VSR request, pass the `:client_request` tuple.  You may use a `from` argument
-  in the tuple that has been created by a previous call and stored in the server state.
-
   This callback is optional. If one is not implemented, the server will fail
   if a cast is performed against it.
   """
   @callback handle_cast(request :: term, state :: term) ::
               {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:stop, reason :: term, new_state}
             when new_state: term
 
@@ -605,8 +566,7 @@ defmodule VsrServer do
   """
   @callback handle_info(msg :: :timeout | term, state :: term) ::
               {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:stop, reason :: term, new_state}
             when new_state: term
 
@@ -622,8 +582,7 @@ defmodule VsrServer do
   """
   @callback handle_continue(continue_arg, state :: term) ::
               {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg}}
               | {:stop, reason :: term, new_state}
             when new_state: term, continue_arg: term
 
@@ -729,13 +688,14 @@ defmodule VsrServer do
   @callback log_clear(log :: term) :: new_log :: term
 
   @doc """
-  Sends a reply to a client.
+  Sends REPLY to a client (SPECIFICATION.md §5.4), addressed by its client id.
 
-  The default implementation uses `GenServer.reply/2` for standard Erlang distribution.
-  Override this for custom communication protocols where the `from` parameter
-  needs to be handled differently (e.g., encoded node references, message passing).
+  The default sends `{:"$vsr_reply", reply}` to the client id as a process or
+  registered name, as `Vsr.Client` expects. Override it when clients are
+  reached by another transport.
   """
-  @callback send_reply(from :: term, reply :: term, inner_state :: term) :: term
+  @callback send_reply(client_id :: term, reply :: Vsr.Message.Reply.t(), inner_state :: term) ::
+              term
 
   @typedoc """
   The replica state that must reach stable storage before the replica sends
@@ -801,13 +761,9 @@ defmodule VsrServer do
   # implementations of vsr_server, they should not depend on access to this information.
 
   @type node_id :: term
-  @typep request_id :: non_neg_integer
-  # Waiters can be GenServer.from tuples or custom from terms (e.g., Maelstrom maps)
-  @typep client_processing :: {:processing, request_id, waiters :: [term()]}
-  @typep client_cached :: {:cached, request_id, result :: term}
-  @typep client_entry :: client_processing | client_cached
-
-  defguardp client_entry_request_id(entry) when elem(entry, 1)
+  # For each client, its latest request number and, once that request has
+  # executed, its result (SPECIFICATION.md §3).
+  @typep client_entry :: {non_neg_integer(), :pending | {:executed, result :: term()}}
 
   @opaque state :: %__MODULE__{
             module: atom(),
@@ -971,6 +927,7 @@ defmodule VsrServer do
     actual_cluster_size = cluster_size || MapSet.size(replicas_set) + 1
 
     Process.put(:"$vsr_node_id", node_id)
+    Process.put(:"$vsr_configuration", [node_id | MapSet.to_list(replicas_set)])
 
     Logger.info(
       "VSR cluster configured: node_id=#{node_id}, size=#{actual_cluster_size}, replicas=#{inspect(MapSet.to_list(replicas_set))}"
@@ -995,6 +952,13 @@ defmodule VsrServer do
 
   def node_id(server), do: GenServer.call(server, :"$vsr_node_id")
 
+  @doc """
+  The node ids of every replica in the group, this one included, from inside a
+  VSR server's own callbacks.
+  """
+  def configuration,
+    do: Process.get(:"$vsr_configuration") || raise("not running in a VSR server context")
+
   defp node_id_impl(state) do
     {:reply, state.node_id, state}
   end
@@ -1017,142 +981,48 @@ defmodule VsrServer do
 
   # VSR Protocol Implementation
 
-  # client request handling.
-  # - if the node is not primary, wrap the client request in a ClientRequest struct and send
-  #   it as a VSR message to the primary node.
-  # - if the node is primary, wrap it into a ClientRequest struct and tail-call.
-  #
-  # REPLIES:
-  # replica nodes are responsible for sending replies to the client WHEN the operation is
-  # committed, and they must detect that they are the source of the operation.
-  # The primary node is responsible for sending replies to the client once the commit
-  # message has been transmitted.
+  # §5.2: only a normal primary processes requests; backups ignore them, and
+  # the client re-sends to every replica if it gets no reply.
+  defp request_impl(%Request{} = request, state) do
+    if normal_primary?(state) do
+      case Map.fetch(state.client_table, request.client_id) do
+        # An older request: drop it.
+        {:ok, {recorded, _}} when request.request_number < recorded ->
+          {:noreply, state}
 
-  defp client_request_impl(operation, from, state) do
-    # this function should be a three-arity function.
-    # perform wrapping into the ClientRequest struct (and sending or tail-calling) here.
+        # The recorded request, already executed: re-send its REPLY.
+        {:ok, {recorded, {:executed, result}}} when request.request_number == recorded ->
+          send_reply(state, request.client_id, request.request_number, result)
+          {:noreply, state}
 
-    # Extract client deduplication info from from parameter if it's a map
-    {client_id, request_id} =
-      case from do
-        %{client_id: cid, request_id: rid} -> {cid, rid}
-        _ -> {nil, nil}
+        # The recorded request, not yet executed: drop it.
+        {:ok, {recorded, :pending}} when request.request_number == recorded ->
+          {:noreply, state}
+
+        _ ->
+          process_new_request(request, state)
       end
-
-    if primary?(state) do
-      # If we are primary, wrap into ClientRequest and tail-call the struct version
-      client_request = %ClientRequest{
-        operation: operation,
-        from: from,
-        client_id: client_id,
-        request_id: request_id
-      }
-
-      client_request_impl(client_request, state)
     else
-      # If we are not primary, wrap and send to primary node
-      primary_node = primary(state)
-
-      client_request = %ClientRequest{
-        operation: operation,
-        from: from,
-        client_id: client_id,
-        request_id: request_id
-      }
-
-      send_to(state, primary_node, client_request)
       {:noreply, state}
     end
   end
 
-  defp client_request_impl(
-         %ClientRequest{
-           operation: operation,
-           from: from,
-           client_id: client_id,
-           request_id: request_id
-         },
-         state
-       ) do
-    # During network partitions or view changes, a ClientRequest may be forwarded to a node
-    # that was primary when the message was sent but is no longer primary when received.
-    # Handle this gracefully by checking current primary status and forwarding if needed.
-    if not primary?(state) do
-      primary_node = primary(state)
-
-      client_request = %ClientRequest{
-        operation: operation,
-        from: from,
-        client_id: client_id,
-        request_id: request_id
-      }
-
-      send_to(state, primary_node, client_request)
-      {:noreply, state}
-    else
-      cond do
-        # §5.2: only a normal primary processes requests; the request is
-        # dropped, and the client re-sends it.
-        state.status != :normal ->
-          {:noreply, state}
-
-        not quorum?(state) ->
-          maybe_send_reply({:error, :no_quorum}, from, state)
-          {:noreply, state}
-
-        # Client deduplication: check if we've seen this request before
-        client_id && request_id ->
-          case Map.fetch(state.client_table, client_id) do
-            :error ->
-              # First request from this client - process normally
-              process_new_client_request(state, operation, from, client_id, request_id)
-
-            {:ok, client_entry} when request_id > client_entry_request_id(client_entry) ->
-              # Newer request from same client - process and update cache
-              process_new_client_request(state, operation, from, client_id, request_id)
-
-            {:ok, {:cached, ^request_id, cached_result}} ->
-              maybe_send_reply(cached_result, from, state)
-              {:noreply, state}
-
-            {:ok, {:cached, cached_request_id, _cached_result}}
-            when request_id < cached_request_id ->
-              # Older request - drop without reply (client should have already received response)
-              {:noreply, state}
-
-            {:ok, {:processing, ^request_id, waiters}} ->
-              # Duplicate request while processing - add to waiter list
-              updated_entry = {:processing, request_id, [from | waiters]}
-              updated_table = Map.put(state.client_table, client_id, updated_entry)
-              {:noreply, %{state | client_table: updated_table}}
-
-            _ ->
-              # Different request_id while processing (shouldn't happen with proper client behavior)
-              # Drop the request
-              {:noreply, state}
-          end
-
-        :else ->
-          # No client deduplication info - process normally (backwards compatibility)
-          process_new_client_request(state, operation, from, client_id, request_id)
-      end
-    end
-  end
-
-  defp maybe_send_reply(what, from, state) do
-    if from, do: state.module.send_reply(from, what, state.inner)
+  # REPLY `v, s, x` to the client (§5.4), which the client id addresses.
+  defp send_reply(state, client_id, request_number, result) do
+    reply = %Reply{view: state.view_number, request_number: request_number, result: result}
+    state.module.send_reply(client_id, reply, state.inner)
   end
 
   # §5.2 step 2: the primary appends the request and sends PREPARE.
-  defp process_new_client_request(state, operation, from, client_id, request_id) do
+  defp process_new_request(%Request{} = request, state) do
     Telemetry.execute(
       [:protocol, :client_request, :start],
       state,
       %{count: 1},
       %{
-        operation: inspect(operation),
-        client_id: client_id,
-        request_id: request_id
+        operation: inspect(request.operation),
+        client_id: request.client_id,
+        request_number: request.request_number
       }
     )
 
@@ -1160,17 +1030,18 @@ defmodule VsrServer do
       append_log_entry(state, %LogEntry{
         view: state.view_number,
         op_number: state.op_number + 1,
-        operation: operation,
-        sender_id: from
+        operation: request.operation,
+        client_id: request.client_id,
+        request_number: request.request_number
       })
 
     prepare_msg = %Prepare{
       view: new_state.view_number,
       op_number: new_state.op_number,
-      operation: operation,
-      commit_number: new_state.commit_number,
-      from: from,
-      leader_id: new_state.node_id
+      operation: request.operation,
+      client_id: request.client_id,
+      request_number: request.request_number,
+      commit_number: new_state.commit_number
     }
 
     Telemetry.execute(
@@ -1206,8 +1077,7 @@ defmodule VsrServer do
       %{count: 1},
       %{
         prepare_view: prepare.view,
-        prepare_op_number: prepare.op_number,
-        sender: prepare.leader_id
+        prepare_op_number: prepare.op_number
       }
     )
 
@@ -1247,7 +1117,8 @@ defmodule VsrServer do
             view: prepare.view,
             op_number: prepare.op_number,
             operation: prepare.operation,
-            sender_id: prepare.from
+            client_id: prepare.client_id,
+            request_number: prepare.request_number
           })
           |> apply_commit_number(prepare.commit_number)
 
@@ -1350,6 +1221,14 @@ defmodule VsrServer do
         {:noreply, start_state_transfer(state, commit.view, primary_for_view(commit.view, state))}
 
       :current ->
+        # COMMIT is the primary's heartbeat (§5.6).
+        Telemetry.execute(
+          [:timer, :heartbeat_received],
+          state,
+          %{count: 1},
+          %{heartbeat_view: commit.view}
+        )
+
         state = reset_primary_inactivity_timer(state)
 
         if primary?(state),
@@ -1487,24 +1366,6 @@ defmodule VsrServer do
 
     send_prepare_ok(new_state)
     new_state
-  end
-
-  defp heartbeat_impl(heartbeat, state) do
-    Telemetry.execute(
-      [:timer, :heartbeat_received],
-      state,
-      %{count: 1},
-      %{
-        heartbeat_view: heartbeat.view,
-        from: heartbeat.leader_id
-      }
-    )
-
-    if heartbeat.view == state.view_number and heartbeat.leader_id == primary(state) do
-      {:noreply, reset_primary_inactivity_timer(state)}
-    else
-      {:noreply, state}
-    end
   end
 
   # §6.1, §6.2: a START-VIEW-CHANGE for a later view starts a view change; one
@@ -1794,20 +1655,8 @@ defmodule VsrServer do
     {:noreply, start_view_change(state, state.view_number + 1)}
   end
 
-  defp primary_for_view(view_number, state) do
-    all_replicas = [state.node_id | MapSet.to_list(state.replicas)]
-    # The configuration is sorted in Erlang term order, which every node computes
-    # identically (SPECIFICATION.md §2).
-    sorted_replicas = Enum.sort(all_replicas)
-    replica_count = length(sorted_replicas)
-
-    if replica_count > 0 do
-      # configuration[v mod n]
-      sorted_replicas |> Enum.drop(rem(view_number, replica_count)) |> hd()
-    else
-      state.node_id
-    end
-  end
+  defp primary_for_view(view_number, state),
+    do: Configuration.primary([state.node_id | MapSet.to_list(state.replicas)], view_number)
 
   # Helper functions
 
@@ -1827,14 +1676,6 @@ defmodule VsrServer do
   # other replica runs the primary-inactivity timer (§5.6, §6.1, §6.6).
   defp normal_primary?(state), do: state.status == :normal and primary?(state)
 
-  defp quorum?(state) do
-    # Count currently connected replicas (including self)
-    # +1 for self
-    connected_count = MapSet.size(state.replicas) + 1
-    # Check if connected nodes form a majority of the total cluster
-    connected_count > div(state.cluster_size, 2)
-  end
-
   # Executes the operations up to `new_commit_number` (§5.4, §5.5), recording
   # each result in the client table. Only the primary replies to clients.
   defp apply_committed_operations(state, new_commit_number, reply? \\ true) do
@@ -1853,7 +1694,7 @@ defmodule VsrServer do
               fn -> state.module.handle_commit(entry.operation, inner_acc) end
             )
 
-          {new_inner, [{result, entry.sender_id} | results_acc]}
+          {new_inner, [{result, entry} | results_acc]}
         end)
 
       Telemetry.execute(
@@ -1874,8 +1715,9 @@ defmodule VsrServer do
       client_table =
         operation_results
         |> Enum.reverse()
-        |> Enum.reduce(state.client_table, fn {result, sender_id}, table ->
-          record_result(table, sender_id, result, replying?, state)
+        |> Enum.reduce(state.client_table, fn {result, entry}, table ->
+          if replying?, do: send_reply(state, entry.client_id, entry.request_number, result)
+          record_result(table, entry, result)
         end)
 
       %{
@@ -1890,49 +1732,21 @@ defmodule VsrServer do
   end
 
   # §5.4 step 3, §5.5 step 3: the result of an executed request goes into the
-  # client table, and the primary sends it to the client, and to any
-  # duplicate requests waiting for it.
-  defp record_result(
-         table,
-         %{client_id: client_id, request_id: request_id} = sender_id,
-         result,
-         reply?,
-         state
-       )
-       when not is_nil(client_id) and not is_nil(request_id) do
-    if reply? do
-      case Map.get(table, client_id) do
-        {:processing, ^request_id, waiters} ->
-          Enum.each(waiters, &state.module.send_reply(&1, result, state.inner))
-
-        _ ->
-          :ok
-      end
-
-      state.module.send_reply(sender_id, result, state.inner)
+  # client table, unless the client has a later request recorded.
+  defp record_result(table, entry, result) do
+    case Map.get(table, entry.client_id) do
+      {recorded, _} when recorded > entry.request_number -> table
+      _ -> Map.put(table, entry.client_id, {entry.request_number, {:executed, result}})
     end
-
-    case Map.get(table, client_id) do
-      {_, recorded, _} when recorded > request_id -> table
-      _ -> Map.put(table, client_id, {:cached, request_id, result})
-    end
-  end
-
-  defp record_result(table, sender_id, result, reply?, state) do
-    if reply? and sender_id, do: state.module.send_reply(sender_id, result, state.inner)
-    table
   end
 
   # §5.2, §5.3: a request appended to the log is the latest of its client.
-  defp record_request(table, %{client_id: client_id, request_id: request_id})
-       when not is_nil(client_id) and not is_nil(request_id) do
-    case Map.get(table, client_id) do
-      {_, recorded, _} when recorded >= request_id -> table
-      _ -> Map.put(table, client_id, {:processing, request_id, []})
+  defp record_request(table, entry) do
+    case Map.get(table, entry.client_id) do
+      {recorded, _} when recorded >= entry.request_number -> table
+      _ -> Map.put(table, entry.client_id, {entry.request_number, :pending})
     end
   end
-
-  defp record_request(table, _sender_id), do: table
 
   # §6.5: after a new log is installed, the client table keeps the results of
   # executed requests, which every later log holds too, and records each
@@ -1940,14 +1754,14 @@ defmodule VsrServer do
   defp rebuild_client_table(state) do
     executed =
       state.client_table
-      |> Enum.filter(fn {_client_id, entry} -> elem(entry, 0) == :cached end)
+      |> Enum.filter(fn {_client_id, {_request_number, result}} -> result != :pending end)
       |> Map.new()
 
     client_table =
       state
       |> get_all_log_entries()
       |> Enum.drop(state.commit_number)
-      |> Enum.reduce(executed, &record_request(&2, &1.sender_id))
+      |> Enum.reduce(executed, &record_request(&2, &1))
 
     %{state | client_table: client_table}
   end
@@ -2022,7 +1836,7 @@ defmodule VsrServer do
       state
       | log: new_log,
         op_number: entry.op_number,
-        client_table: record_request(state.client_table, entry.sender_id)
+        client_table: record_request(state.client_table, entry)
     }
   end
 
@@ -2188,14 +2002,9 @@ defmodule VsrServer do
     |> persist_changes(state)
   end
 
+  # §5.6: an idle primary sends COMMIT, which is also the heartbeat.
   def handle_info(:"$vsr_heartbeat_tick", state) do
     if normal_primary?(state) do
-      heartbeat_msg = %Heartbeat{
-        view: state.view_number,
-        leader_id: state.node_id
-      }
-
-      # Emit telemetry for heartbeat sent
       Telemetry.execute(
         [:timer, :heartbeat_sent],
         state,
@@ -2203,9 +2012,8 @@ defmodule VsrServer do
         %{}
       )
 
-      broadcast(state, heartbeat_msg)
-      new_state = start_heartbeat_timer(state)
-      {:noreply, new_state}
+      broadcast(state, %Commit{view: state.view_number, commit_number: state.commit_number})
+      {:noreply, start_heartbeat_timer(state)}
     else
       {:noreply, state}
     end
@@ -2249,13 +2057,6 @@ defmodule VsrServer do
 
   defp wrap_reply({:reply, reply, inner}, state), do: {:reply, reply, %{state | inner: inner}}
 
-  defp wrap_reply({:reply, reply, inner, {:client_request, operation}}, state) do
-    case client_request_impl(operation, nil, %{state | inner: inner}) do
-      {:noreply, new_state} ->
-        {:reply, reply, new_state}
-    end
-  end
-
   defp wrap_reply({:reply, reply, inner, extra}, state) do
     {:reply, reply, %{state | inner: inner}, extra}
   end
@@ -2267,12 +2068,6 @@ defmodule VsrServer do
 
   defp wrap_noreply({:noreply, inner}, state), do: {:noreply, %{state | inner: inner}}
 
-  defp wrap_noreply({:noreply, inner, {:client_request, from, operation}}, state),
-    do: client_request_impl(operation, from, %{state | inner: inner})
-
-  defp wrap_noreply({:noreply, inner, {:client_request, operation}}, state),
-    do: client_request_impl(operation, nil, %{state | inner: inner})
-
   defp wrap_noreply({:noreply, inner, extra}, state),
     do: {:noreply, %{state | inner: inner}, extra}
 
@@ -2281,7 +2076,7 @@ defmodule VsrServer do
 
   defp route_vsr_message(vsr_message, state) do
     case vsr_message do
-      %ClientRequest{} -> client_request_impl(vsr_message, state)
+      %Request{} -> request_impl(vsr_message, state)
       %Prepare{} -> prepare_impl(vsr_message, state)
       %PrepareOk{} -> prepare_ok_impl(vsr_message, state)
       %Commit{} -> commit_impl(vsr_message, state)
@@ -2290,7 +2085,6 @@ defmodule VsrServer do
       %StartView{} -> start_view_impl(vsr_message, state)
       %GetState{} -> get_state_impl(vsr_message, state)
       %NewState{} -> new_state_impl(vsr_message, state)
-      %Heartbeat{} -> heartbeat_impl(vsr_message, state)
     end
   end
 

@@ -9,7 +9,7 @@ defmodule Vsr.Laws.Refinement do
   `abstract/1` maps a server state to a `Vrr.ProcState`, and `message/2` maps
   a VSR message to a `Vrr.Msg`:
 
-    * A log entry is the command `{client_id, request_id, operation}`. The
+    * A log entry is the command `{client_id, request_number, operation}`. The
       model's commands are opaque values compared for equality, and the
       model's primary only appends a command not already in its log, which
       stands in for the client table (`Vrr/Model.lean`, "Scope").
@@ -100,19 +100,19 @@ defmodule Vsr.Laws.Refinement do
   defp abstract_entries([], _next), do: []
 
   defp abstract_entries([%{op_number: next} = entry | rest], next),
-    do: [command(entry.operation, entry.sender_id) | abstract_entries(rest, next + 1)]
+    do: [command(entry) | abstract_entries(rest, next + 1)]
 
   defp abstract_entries(_entries, _next), do: [:misnumbered]
 
-  defp command(operation, %{client_id: client_id, request_id: request_id}),
-    do: {client_id, request_id, operation}
+  # A log entry or a PREPARE carries the REQUEST.
+  defp command(m), do: {m.client_id, m.request_number, m.operation}
 
   @doc """
   The `Vrr.Msg` of a message `to` a replica. NEW-STATE names its addressee in
   the model.
   """
   def message(%Prepare{} = m, _to),
-    do: {:prepare, m.view, command(m.operation, m.from), m.op_number, m.commit_number}
+    do: {:prepare, m.view, command(m), m.op_number, m.commit_number}
 
   def message(%PrepareOk{} = m, _to), do: {:prepare_ok, m.view, m.op_number, m.replica}
   def message(%Commit{} = m, _to), do: {:commit, m.view, m.commit_number}
@@ -141,7 +141,7 @@ defmodule Vsr.Laws.Refinement do
 
   def message(_other, _to), do: :unmodelled
 
-  defp commands(entries), do: Enum.map(entries, &command(&1.operation, &1.sender_id))
+  defp commands(entries), do: Enum.map(entries, &command/1)
 
   ## What a replica remembers
 

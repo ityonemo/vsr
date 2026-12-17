@@ -71,8 +71,8 @@ Emitted when a primary node starts processing a client request.
 
 **Metadata:**
 - `operation` - String representation of the operation
-- `client_id` - Client identifier (if provided for deduplication)
-- `request_id` - Request identifier (if provided for deduplication)
+- `client_id` - The client id of the REQUEST
+- `request_number` - The request number of the REQUEST
 - `node_id` - The node's identifier
 - `view_number` - Current view number
 - `status` - Current node status
@@ -340,7 +340,8 @@ Emitted when a committed operation completes execution on the state machine.
 
 ### `[:vsr, :timer, :heartbeat_received]`
 
-Emitted when a backup receives a heartbeat from the primary.
+Emitted when a replica receives a COMMIT of its current view, which is also
+the primary's heartbeat.
 
 **Measurements:**
 - `count` - Always 1

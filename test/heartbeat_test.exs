@@ -94,8 +94,8 @@ defmodule HeartbeatTest do
 
     # Simulate receiving heartbeat
     telemetry_ref = TelemetryHelper.expect([:timer, :heartbeat_received])
-    heartbeat = %Vsr.Message.Heartbeat{}
-    VsrServer.vsr_send(replica2, heartbeat)
+    # COMMIT from the primary of the view is the heartbeat (§5.6).
+    VsrServer.vsr_send(replica2, %Vsr.Message.Commit{view: 0, commit_number: 0})
 
     # Wait for heartbeat to be processed
     TelemetryHelper.wait_for(telemetry_ref)

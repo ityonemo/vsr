@@ -57,7 +57,7 @@ how a replica responds to a protocol message.
 
 | Requirement | Status | Notes |
 |---|---|---|
-| `primary(v) = configuration[v mod n]` over a shared sorted order | Substitution | `primary_for_view/2` (~1782) sorts by `:erlang.term_to_binary/1` (§0.2). Under Lynx, node ids must not be pids, because Lynx does not allow ordering pids. |
+| `primary(v) = configuration[v mod n]` over a shared sorted order | Substitution | `Vsr.Configuration.primary/2`, used by replicas and `Vsr.Client` alike, sorts the node ids in Erlang term order. Under Lynx, node ids must not be pids, because Lynx does not allow ordering pids. |
 
 ## 3. Replica State
 
@@ -65,7 +65,7 @@ how a replica responds to a protocol message.
 |---|---|---|
 | `view_number`, `op_number`, `commit_number`, `log`, `client_table`, `last_normal_view` | Conforms | Struct fields of the same names (~726). |
 | `status` | Conforms | `:normal`, `:view_change`, plus `:uninitialized` (Substitution). `recovering` is unused once state is durable (SPECIFICATION.md §8). |
-| Log entries with viewstamp | Conforms | `Vsr.LogEntry` records `view` and `op_number`. It stores the client's `from` (`sender_id`) rather than the REQUEST with `c, s`. |
+| Log entries with viewstamp | Conforms | `Vsr.LogEntry` records `view`, `op_number` and the REQUEST: `operation`, `client_id`, `request_number`. |
 | `prepare_oks` as sets of replicas | **Corrected** | `prepare_oks` maps each backup to the largest op-number it acknowledged in the current view; the backups that prepared op `n` are those mapped to `n` or more (F2). |
 | `start_view_changes` as sets of replicas | Conforms | `start_view_changes`, the other replicas heard from in the current view. |
 | `do_view_changes` one per sender | **Fixed** | `do_view_changes`, keyed by sender; the primary's own is counted once (F1). |
@@ -76,14 +76,13 @@ how a replica responds to a protocol message.
 
 | Message | Status | Notes |
 |---|---|---|
-| REQUEST | **Fault (deviation)** | `ClientRequest`: `client_id` and `request_id` are optional (F15). Has unused fields `read_only` and `client_key` (F20). |
-| PREPARE | Conforms | Also carries `from` (the client) and `leader_id`. |
+| REQUEST | **Corrected** | `Request`: `operation`, `client_id`, `request_number`, all required (F15, F20). |
+| PREPARE | Conforms | `v, m, n, k`, with the REQUEST `m` as its three fields. |
 | PREPARE-OK, COMMIT, START-VIEW-CHANGE, DO-VIEW-CHANGE, START-VIEW, GET-STATE | Conforms | |
-| REPLY | **Fault (deviation)** | `send_reply/3` sends only the result, without `v` and `s` (F17). |
+| REPLY | **Corrected** | `Reply`: `view`, `request_number`, `result`, sent through `send_reply/3` to the client id (F17). |
 | NEW-STATE | Conforms | `NewState`: `v, l, n, k`, and the sender (F19 corrected). |
 | RECOVERY, RECOVERY-RESPONSE | Not required | Unused once state is durable (SPECIFICATION.md §8). |
-| (extra) `Heartbeat` | **Fault (deviation)** | Not a protocol message (F18). |
-| (extra) `StartViewChangeAck`, `ViewChangeOk` | **Fault (deviation)** | Dead definitions (F20). |
+| (extra) `Heartbeat`, `StartViewChangeAck`, `ViewChangeOk` | **Corrected** | Removed (F18, F20). |
 
 ## 5. Normal Operation
 
@@ -99,13 +98,13 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Backups ignore requests | **Fault (deviation)** | Backups forward to the primary (~970, ~985) (F13). |
-| Drop older request numbers | Conforms | ~1035. |
-| Re-send the reply for an executed request | Conforms | ~1030. |
-| Drop a duplicate of an unexecuted request | **Fault (deviation)** | Added to a waiter list (~1040) (F14). |
-| Every request has `c, s` | **Fault (deviation)** | Requests without them skip the client table (~1052) (F15). |
-| No reply unless processed | **Fault (deviation)** | A primary not `normal` now drops the request (F16, fixed). `{:error, :no_quorum}` remains for a `replicas` list shorter than a majority of `cluster_size`, a misconfiguration (F16). |
-| Append, update client table, send PREPARE | Conforms | `process_new_client_request`. |
+| Backups ignore requests | **Corrected** | `request_impl/2` processes a REQUEST only as a normal primary (F13). |
+| Drop older request numbers | Conforms | `request_impl/2`. |
+| Re-send the reply for an executed request | Conforms | `request_impl/2`. |
+| Drop a duplicate of an unexecuted request | **Corrected** | The client table records `{request_number, :pending}`; a duplicate is dropped (F14). |
+| Every request has `c, s` | **Corrected** | Required fields of `Request` (F15). |
+| No reply unless processed | **Corrected** | There are no error replies; a request that cannot commit gets no REPLY, and the client keeps re-sending (F16). |
+| Append, update client table, send PREPARE | Conforms | `process_new_request/2`. |
 
 ### 5.3 PREPARE
 
@@ -123,7 +122,7 @@ how a replica responds to a protocol message.
 |---|---|---|
 | Count distinct replicas | **Corrected** | `commit_prepared/1` commits the largest op prepared by `f` different backups (F2). |
 | A PREPARE-OK for `n` covers earlier ops | Conforms | Each backup's largest acknowledged op-number counts for every op up to it. |
-| Execute in order, reply | Conforms, except REPLY format (F17) | `apply_committed_operations`. |
+| Execute in order, reply | Conforms | `apply_committed_operations`; the primary sends REPLY `v, s, x` (F17 corrected). |
 
 ### 5.5 COMMIT
 
@@ -136,13 +135,13 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| COMMIT is the heartbeat | **Fault (deviation)** | A separate `Heartbeat` message (~1370, ~2262) (F18). |
+| COMMIT is the heartbeat | **Corrected** | The heartbeat tick sends COMMIT; a COMMIT of the current view resets a backup's inactivity timer (F18). |
 
 ### 5.7 Clients
 
 | Rule | Status | Notes |
 |---|---|---|
-| Client proxy (one outstanding request, increasing numbers, re-send to all, discard duplicates) | **Missing** | `Vsr.ListKv` and the Maelstrom adapter call one server directly (F21). |
+| Client proxy (one outstanding request, increasing numbers, re-send to all, discard duplicates) | **Corrected** | `Vsr.Client` (F21). It queues requests behind the outstanding one, sends to the primary of the view it believes current, re-sends to every replica each `retry_interval`, learns the view from each REPLY, and ignores REPLYs for other request numbers. The test helpers `Vsr.ListKv.request/2` and `Vsr.DurableKv.request/2` run one per request. A Maelstrom node hosts one per Maelstrom client it hears from (`MaelstromKv`, "Client proxies"); REPLYs reach it as `ClientReply` messages. |
 
 ## 6. View Change
 
@@ -215,7 +214,7 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Restart with request number `latest + 2` | **Missing** | Part of F21. |
+| Restart with request number `latest + 2` | **Missing** | `Vsr.Client` has no way to fetch its latest request number (F28). A client whose id is its pid, the default, restarts as a new client, and a Maelstrom node's proxies take the node's incarnation into their ids, so neither reuses a client id. A client given a fixed `:client_id` must not be restarted under it. |
 
 ## 9. Correctness Properties
 
@@ -228,8 +227,8 @@ all pass:
 | `single_replica_test.exs` | One replica, two clients, two requests each (writes, reads, re-sends). |
 | `three_replicas_test.exs` `normal_operation` | Three replicas, one client, two requests. |
 | `three_replicas_test.exs` `two_clients` | Three replicas, two clients, one request each. |
-| `view_change_test.exs` | Three replicas; two turns, each a write or the timeout of any replica. |
-| `restart_test.exs` | Three replicas; two turns, each a write, a backup's timeout, or the crash and restart of any replica. |
+| `view_change_test.exs` | Three replicas; two turns, each a write (to `:r0` or `:r1`, the primaries of views 0 and 1) or the timeout of any replica. |
+| `restart_test.exs` | Three replicas; two turns, each a write (to `:r0` or `:r1`), a backup's timeout, or the crash and restart of any replica. |
 
 **What they check.**
 - I1–I5 at every step.
@@ -238,7 +237,10 @@ all pass:
   - A restart must change nothing the model sees, which is the model's `restart`.
   - `Vsr.Laws.Refinement` transcribes the model's actions into Elixir, and `Vsr.Laws.RefinedServer` applies the check to each callback.
   - The check maps server states and messages to the model's. A run in which some step is not a model step fails, with that step as the exit reason.
-- Deliberately breaking the server confirms the check catches faults. With `do_view_change_sent` dropped from the durable fields, `restart_test.exs` fails: a replica that sent DO-VIEW-CHANGE restarts and comes back without the flag.
+- Deliberately breaking the server confirms the check catches faults.
+  - With `do_view_change_sent` dropped from the durable fields, `restart_test.exs` fails: a replica that sent DO-VIEW-CHANGE restarts and comes back without the flag.
+  - With the re-sent REPLY for an executed request removed, `single_replica_test.exs` fails: the re-sent REQUEST is appended again, which no model step does.
+- The law clients play the client proxy themselves, not `Vsr.Client`: a Lynx client receives nothing but replies to its calls. `Vsr.LawKv.request/3` calls a replica, which sends the REQUEST to itself and answers the call when it, as primary, sends the REPLY. A write sent to a replica that is not the primary is ignored, as the spec has it, and the client gives up on it.
 
 **Limits.**
 - The bounds are small. Three turns of the view-change nemesis exhaust the 14 GB the check is given, so longer runs are unexplored.
@@ -257,9 +259,9 @@ The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to t
 | S2 survival of committed operations | Bounded (refinement) | |
 | S3 quorum | Bounded (refinement) | |
 | S4 one history per view | Bounded (refinement) | |
-| S5 at-most-once execution | Bounded (laws without view changes) | F15 |
+| S5 at-most-once execution | Bounded (laws without view changes) | |
 | S6 validity | Unverified | |
-| S7 linearizability | Bounded (laws) | F17 |
+| S7 linearizability | Bounded (laws) | |
 | S8 recovery | Bounded (`restart_test.exs`) | |
 | L1–L4 liveness | Unverified | The laws state no liveness property. |
 
@@ -289,18 +291,19 @@ The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to t
 | F10 | corrected | 7 | GET-STATE answered in any status; NEW-STATE could move state backwards. |
 | F11 | corrected | 8 | The paper's recovery protocol is replaced by durable state (SPECIFICATION.md §8, correction), which now covers everything §8 lists, `do_view_change_sent` included. |
 | F12 | corrected | 5.1 | PREPARE and COMMIT processed regardless of status. |
-| F13 | deviation | 5.2 | Backups forward client requests. |
-| F14 | deviation | 5.2 | Waiter list for duplicate in-flight requests. |
-| F15 | deviation | 5.2 | Requests without client id or request number accepted. |
-| F16 | deviation | 5.2 | Error replies. `:not_primary` removed; `:no_quorum` remains for a misconfigured `replicas` list. |
-| F17 | deviation | 4, 5.4 | REPLY lacks view-number and request number. |
-| F18 | deviation | 5.6 | Separate Heartbeat message instead of COMMIT. |
+| F13 | corrected | 5.2 | Backups forwarded client requests. |
+| F14 | corrected | 5.2 | Waiter list for duplicate in-flight requests. |
+| F15 | corrected | 5.2 | Requests without client id or request number accepted. |
+| F16 | corrected | 5.2 | Error replies (`:not_primary`, `:no_quorum`). |
+| F17 | corrected | 4, 5.4 | REPLY lacked view-number and request number. |
+| F18 | corrected | 5.6 | Separate Heartbeat message instead of COMMIT. |
 | F19 | corrected | 7 | NEW-STATE carried an application snapshot instead of the log suffix. |
-| F20 | deviation | 4 | Dead message types and fields. |
-| F21 | missing | 5.7, 8.1 | No client proxy. |
+| F20 | corrected | 4 | Dead message types and fields. |
+| F21 | corrected | 5.7 | No client proxy. |
 | F22 | corrected | 6.6 | A stalled view change never retried; the timer was not re-armed outside `normal`. |
 | F23 | corrected | 5.3, 7 | No state transfer for gaps in the current view. |
 | F24 | corrected | 5.3 | Backup ignored the commit-number in PREPARE. |
 | F25 | corrected | 6.1, 6.3 | Higher-view DO-VIEW-CHANGE did not start a view change. |
 | F26 | fixed | 6.3, 6.4 | After a view change, committed operations were not executed, `last_normal_view` was not set, and `op_number` came from the message rather than the log. |
 | F27 | fixed | 6.2 | A replica that joined a view change on another's START-VIEW-CHANGE did not count itself and needed `f + 1` others; with `n = 3` and the primary down the view change stalled. Found by isolating the unit tests from the live cluster. |
+| F28 | missing | 8.1 | A client cannot fetch its latest request number after a restart. |

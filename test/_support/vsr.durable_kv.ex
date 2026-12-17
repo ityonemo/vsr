@@ -32,19 +32,40 @@ defmodule Vsr.DurableKv do
   Writes a value to the key-value store.
   """
   def write(server, key, value) do
-    GenServer.call(server, {:client_request, {:write, key, value}})
+    request(server, {:write, key, value})
   end
 
   @doc """
   Reads a value from the key-value store.
   """
   def read(server, key) do
-    GenServer.call(server, {:client_request, {:read, key}})
+    request(server, {:read, key})
   end
 
-  def handle_call({:client_request, operation}, from, state) do
-    {:noreply, state, {:client_request, from, operation}}
+  @doc """
+  Runs `operation` through a fresh `Vsr.Client` that knows the configuration
+  and current view of `replica`, and returns its result.
+  """
+  def request(replica, operation) do
+    vsr = VsrServer.dump(replica)
+
+    {:ok, client} =
+      Vsr.Client.start(
+        replicas: [vsr.node_id | MapSet.to_list(vsr.replicas)],
+        view: vsr.view_number,
+        send: &send_request(&1, &2, vsr.node_id, replica)
+      )
+
+    result = Vsr.Client.request(client, operation)
+    Vsr.Client.stop(client)
+    result
   end
+
+  # `replica` need not be registered under its node id.
+  defp send_request(node_id, request, node_id, replica), do: VsrServer.vsr_send(replica, request)
+
+  defp send_request(node_id, request, _, _replica),
+    do: Vsr.Client.send_to_process(node_id, request)
 
   def handle_call(:get_data, _from, state) do
     {:reply, state.data, state}

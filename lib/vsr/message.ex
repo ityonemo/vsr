@@ -6,10 +6,38 @@ defmodule Vsr.Message do
   type safety and clear documentation of the protocol.
   """
 
+  # Client Messages
+  defmodule Request do
+    @moduledoc """
+    REQUEST `op, c, s` (SPECIFICATION.md §4), from a client to the primary:
+    the operation, the client id, and the client's request number.
+
+    The client id is also where replies go: the replica passes it to
+    `c:VsrServer.send_reply/3`.
+    """
+    @enforce_keys [:operation, :client_id, :request_number]
+    defstruct @enforce_keys
+  end
+
+  defmodule Reply do
+    @moduledoc """
+    REPLY `v, s, x` (SPECIFICATION.md §4), from the primary to a client: the
+    view, the request number, and the result.
+    """
+    @enforce_keys [:view, :request_number, :result]
+    defstruct @enforce_keys
+
+    @type t :: %__MODULE__{view: non_neg_integer(), request_number: pos_integer(), result: term()}
+  end
+
   # Normal Operation Messages
   defmodule Prepare do
-    @moduledoc "PREPARE message sent by primary to backups"
-    defstruct [:view, :op_number, :operation, :commit_number, :from, :leader_id]
+    @moduledoc """
+    PREPARE `v, m, n, k` sent by the primary to backups. The client's REQUEST
+    `m` is carried as its three fields `operation`, `client_id` and
+    `request_number`.
+    """
+    defstruct [:view, :op_number, :operation, :client_id, :request_number, :commit_number]
   end
 
   defmodule PrepareOk do
@@ -28,11 +56,6 @@ defmodule Vsr.Message do
     defstruct [:view, :replica]
   end
 
-  defmodule StartViewChangeAck do
-    @moduledoc "ACK response to START-VIEW-CHANGE"
-    defstruct [:view, :replica]
-  end
-
   defmodule DoViewChange do
     @moduledoc "DO-VIEW-CHANGE message sent to new primary"
     defstruct [:view, :log, :last_normal_view, :op_number, :commit_number, :from]
@@ -41,11 +64,6 @@ defmodule Vsr.Message do
   defmodule StartView do
     @moduledoc "START-VIEW message from new primary to all replicas"
     defstruct [:view, :log, :op_number, :commit_number]
-  end
-
-  defmodule ViewChangeOk do
-    @moduledoc "VIEW-CHANGE-OK response to new primary"
-    defstruct [:view, :from]
   end
 
   # State Transfer Messages
@@ -57,19 +75,5 @@ defmodule Vsr.Message do
   defmodule NewState do
     @moduledoc "NEW-STATE response containing replica state"
     defstruct [:view, :log, :op_number, :commit_number, :leader_id]
-  end
-
-  # Client Messages
-  defmodule ClientRequest do
-    @moduledoc "Client request message"
-    defstruct [:operation, :from, :read_only, :client_key, :client_id, :request_id]
-  end
-
-  # CLIENT-REPLY is ignored since we can directly reply over erlang message bus.
-
-  # Control Messages
-  defmodule Heartbeat do
-    @moduledoc "Control message for primary to check replica liveness"
-    defstruct [:view, :leader_id]
   end
 end

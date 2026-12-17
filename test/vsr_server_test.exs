@@ -44,7 +44,7 @@ defmodule VsrServerTest do
       operation = {:write, "key1", "value1"}
 
       # This should complete successfully since we have quorum in single-node mode
-      assert :ok = GenServer.call(server, {:client_request, operation})
+      assert :ok = Vsr.ListKv.request(server, operation)
     end
   end
 
@@ -55,9 +55,9 @@ defmodule VsrServerTest do
         view: 0,
         op_number: 1,
         operation: {:write, "key1", "value1"},
-        commit_number: 0,
-        from: self(),
-        leader_id: "n0"
+        client_id: self(),
+        request_number: 1,
+        commit_number: 0
       }
 
       # Verify the prepare message has all required fields
@@ -65,8 +65,8 @@ defmodule VsrServerTest do
       assert prepare.op_number == 1
       assert prepare.operation == {:write, "key1", "value1"}
       assert prepare.commit_number == 0
-      assert prepare.from == self()
-      assert prepare.leader_id == "n0"
+      assert prepare.client_id == self()
+      assert prepare.request_number == 1
 
       # Verify server is still responsive after testing message structure
       state = VsrServer.dump(server)

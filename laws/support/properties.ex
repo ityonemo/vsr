@@ -66,7 +66,7 @@ defmodule Vsr.Laws.Properties do
 
   @doc """
   Replays log entries through the sequential specification, returning the
-  final data and each entry's result, keyed by `{client_id, request_id}`.
+  final data and each entry's result, keyed by `{client_id, request_number}`.
   """
   def replay(entries) do
     Enum.reduce(entries, {%{}, %{}}, fn entry, {data, results} ->
@@ -75,11 +75,10 @@ defmodule Vsr.Laws.Properties do
     end)
   end
 
-  defp request_key(%{sender_id: %{client_id: client_id, request_id: request_id}}),
-    do: {client_id, request_id}
+  defp request_key(entry), do: {entry.client_id, entry.request_number}
 
   @doc """
-  S5 (at-most-once execution): no request `(client_id, request_id)` appears
+  S5 (at-most-once execution): no request `(client_id, request_number)` appears
   twice in the committed prefix.
   """
   def at_most_once?(replica) do
@@ -96,8 +95,8 @@ defmodule Vsr.Laws.Properties do
     {_data, results} = replay(committed(replica))
 
     Enum.all?(clients, fn %{pid: client_id, state: client} ->
-      Enum.all?(client.replies, fn {request_id, reply} ->
-        Map.fetch(results, {client_id, request_id}) == {:ok, reply}
+      Enum.all?(client.replies, fn {request_number, reply} ->
+        Map.fetch(results, {client_id, request_number}) == {:ok, reply}
       end)
     end)
   end
