@@ -266,10 +266,15 @@ defmodule VsrServer do
     # Optional
     replicas: [:node2, :node3],          # Other replica node IDs (auto-computed if not provided)
     heartbeat_interval: 100,             # Primary heartbeat interval (ms)
-    heartbeat_timeout: 500,              # Backup timeout for primary failure (ms)
+    primary_inactivity_timeout: 500,     # Backup timeout for primary failure (ms)
     name: {:global, :my_vsr_server}      # GenServer registration
   )
   ```
+
+  Either timer may be set to `:infinity`, in which case the server never
+  schedules it. Its timeout then happens only when something else delivers
+  the timer message, which lets tests and model checkers decide when a
+  primary is suspected to have failed.
 
   ## Complete Example: Maelstrom Integration
 
@@ -357,6 +362,7 @@ defmodule VsrServer do
 
   use GenServer
   require Logger
+  require Vsr.Telemetry
 
   alias Vsr.Telemetry
   alias Vsr.Message.ClientRequest
@@ -776,9 +782,9 @@ defmodule VsrServer do
             last_normal_view: non_neg_integer(),
             heartbeat_timer_ref: reference() | nil,
             primary_inactivity_timer_ref: reference() | nil,
-            primary_inactivity_timeout: non_neg_integer(),
+            primary_inactivity_timeout: timeout(),
             view_change_timeout: non_neg_integer(),
-            heartbeat_interval: non_neg_integer(),
+            heartbeat_interval: timeout(),
             client_table: %{optional(node_id()) => client_entry},
             leadership_span_context: reference() | nil
           }
@@ -1399,13 +1405,11 @@ defmodule VsrServer do
       start_view_change.view > state.view_number ->
       # If this node was primary, emit leadership span stop event
       if primary?(state) and state.leadership_span_context do
-        start_time = System.monotonic_time()
-
         Telemetry.execute(
           [:leadership, :stop],
           state,
           %{
-            monotonic_time: start_time,
+            monotonic_time: System.monotonic_time(),
             duration: 0
           },
           %{
@@ -1781,12 +1785,14 @@ defmodule VsrServer do
 
   defp primary_for_view(view_number, state) do
     all_replicas = [state.node_id | MapSet.to_list(state.replicas)]
-    # Use :erlang.term_to_binary for stable, deterministic ordering across all nodes
-    sorted_replicas = Enum.sort_by(all_replicas, &:erlang.term_to_binary/1)
+    # The configuration is sorted in Erlang term order, which every node computes
+    # identically (SPECIFICATION.md §2).
+    sorted_replicas = Enum.sort(all_replicas)
     replica_count = length(sorted_replicas)
 
     if replica_count > 0 do
-      Enum.at(sorted_replicas, rem(view_number, replica_count))
+      # configuration[v mod n]
+      sorted_replicas |> Enum.drop(rem(view_number, replica_count)) |> hd()
     else
       state.node_id
     end
@@ -1896,23 +1902,12 @@ defmodule VsrServer do
       {new_inner, operation_results} =
         Enum.reduce(log_entries, {state.inner, []}, fn entry, {inner_acc, results_acc} ->
           # Execute operation with telemetry span
-          metadata =
-            state
-            |> Telemetry.common_metadata()
-            |> Map.merge(%{
-              telemetry_span_context: make_ref(),
-              extra_op_number: entry.op_number,
-              operation: inspect(entry.operation)
-            })
-
           {new_inner, result} =
-            :telemetry.span(
-              [:vsr, :state_machine, :operation],
-              metadata,
-              fn ->
-                {new_inner, result} = state.module.handle_commit(entry.operation, inner_acc)
-                {{new_inner, result}, %{}}
-              end
+            Telemetry.span(
+              [:state_machine, :operation],
+              state,
+              %{extra_op_number: entry.op_number, operation: inspect(entry.operation)},
+              fn -> state.module.handle_commit(entry.operation, inner_acc) end
             )
 
           {new_inner, [{entry.op_number, result, entry.sender_id} | results_acc]}
@@ -2012,7 +2007,7 @@ defmodule VsrServer do
   end
 
   defp broadcast(state, message) do
-    Enum.each(state.replicas, fn replica ->
+    Enum.each(MapSet.to_list(state.replicas), fn replica ->
       send_to(state, replica, message)
     end)
   end
@@ -2127,7 +2122,7 @@ defmodule VsrServer do
           }
         )
 
-        timer_ref = Process.send_after(self(), :"$vsr_heartbeat_tick", state.heartbeat_interval)
+        timer_ref = schedule_timer(:"$vsr_heartbeat_tick", state.heartbeat_interval)
         {timer_ref, span_ctx}
       else
         {nil, nil}
@@ -2135,11 +2130,7 @@ defmodule VsrServer do
 
     inactivity_ref =
       if not primary?(state) do
-        Process.send_after(
-          self(),
-          :"$vsr_primary_inactivity_timeout",
-          state.primary_inactivity_timeout
-        )
+        schedule_timer(:"$vsr_primary_inactivity_timeout", state.primary_inactivity_timeout)
       else
         nil
       end
@@ -2159,11 +2150,7 @@ defmodule VsrServer do
 
     new_ref =
       if not primary?(state) do
-        Process.send_after(
-          self(),
-          :"$vsr_primary_inactivity_timeout",
-          state.primary_inactivity_timeout
-        )
+        schedule_timer(:"$vsr_primary_inactivity_timeout", state.primary_inactivity_timeout)
       else
         nil
       end
@@ -2193,7 +2180,7 @@ defmodule VsrServer do
           }
         )
 
-        timer_ref = Process.send_after(self(), :"$vsr_heartbeat_tick", state.heartbeat_interval)
+        timer_ref = schedule_timer(:"$vsr_heartbeat_tick", state.heartbeat_interval)
         {timer_ref, span_ctx}
       else
         {nil, nil}
@@ -2201,6 +2188,12 @@ defmodule VsrServer do
 
     %{state | heartbeat_timer_ref: new_ref, leadership_span_context: span_context}
   end
+
+  # A timer interval of `:infinity` schedules nothing: the timeout then only
+  # happens if something else (a test harness, or a model checker's nemesis)
+  # delivers the timer message to the server.
+  defp schedule_timer(_message, :infinity), do: nil
+  defp schedule_timer(message, interval), do: Process.send_after(self(), message, interval)
 
   # Log callback adapters
   defp log_append(state, entry), do: state.module.log_append(state.log, entry)

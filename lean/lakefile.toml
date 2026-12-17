@@ -1,0 +1,8 @@
+name = "vsr_tla"
+defaultTargets = ["VsrTla", "Vrr"]
+
+[[lean_lib]]
+name = "VsrTla"
+
+[[lean_lib]]
+name = "Vrr"
