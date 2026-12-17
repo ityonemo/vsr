@@ -278,8 +278,7 @@ defmodule VsrTest do
     :telemetry.detach("span-stop-#{inspect(stop_handler_id)}")
   end
 
-  test "leadership span emits proper telemetry events", %{replicas: [replica1 | _]} do
-    # Manually attach handlers to capture leadership span events
+  test "leadership span starts when a replica becomes the primary" do
     test_pid = self()
     start_handler_id = make_ref()
 
@@ -294,25 +293,14 @@ defmodule VsrTest do
       nil
     )
 
-    # The replica1 should be the primary for view 0, so it should have already emitted
-    # a leadership:start event during initialization. However, we attached the handler
-    # after initialization, so we won't receive that event.
+    # A group of one: the replica is the primary of view 0 from the start.
+    node_id = :"leader_#{System.unique_integer([:positive])}"
+    {:ok, _replica} = Vsr.ListKv.start_link(node_id: node_id, cluster_size: 1, replicas: [])
 
-    # Instead, let's verify that the replica has a leadership_span_context
-    state = VsrServer.dump(replica1)
-
-    # replica1 should be primary and have a span context
-    all_replicas = [state.node_id | MapSet.to_list(state.replicas)]
-    sorted_replicas = Enum.sort(all_replicas)
-    expected_primary = Enum.at(sorted_replicas, rem(state.view_number, length(sorted_replicas)))
-
-    if state.node_id == expected_primary do
-      assert state.leadership_span_context != nil,
-             "Primary node should have leadership_span_context"
-
-      assert is_reference(state.leadership_span_context),
-             "leadership_span_context should be a reference"
-    end
+    assert_receive {:leadership_start, measurements, %{node_id: ^node_id} = metadata}
+    assert Map.has_key?(measurements, :monotonic_time)
+    assert Map.has_key?(measurements, :system_time)
+    assert is_reference(metadata.telemetry_span_context)
 
     :telemetry.detach("leadership-start-#{inspect(start_handler_id)}")
   end

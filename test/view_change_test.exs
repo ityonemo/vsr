@@ -71,36 +71,27 @@ defmodule ViewChangeTest do
   end
 
   describe "start_view_change_impl/2" do
-    test "processes StartViewChange message and transitions to view_change status", %{
-      replicas: [replica1 | _],
-      node_ids: [node1_id | _]
-    } do
-      # Get initial state
+    test "processes StartViewChange message and transitions to view_change status" do
+      # Isolated: no live peer can complete the view change before the dump
+      unique_id = System.unique_integer([:positive])
+      [node1_id, node2_id, node3_id] = for n <- 1..3, do: :"vs#{n}_#{unique_id}"
+      replica1 = isolated_replica(node1_id, [node2_id, node3_id])
+
       initial_state = VsrServer.dump(replica1)
       assert initial_state.status == :normal
       assert initial_state.view_number == 0
 
-      # Set up expectation before triggering the event
-      telemetry_ref = TelemetryHelper.expect([:state, :status_change])
+      VsrServer.vsr_send(replica1, %StartViewChange{view: 1, replica: node3_id})
 
-      # Send StartViewChange message directly via VSR protocol
-      start_view_change_msg = %StartViewChange{
-        view: 1,
-        replica: node1_id
-      }
-
-      VsrServer.vsr_send(replica1, start_view_change_msg)
-
-      # Wait for the event with filter for view_change status
-      TelemetryHelper.wait_for(telemetry_ref, &(&1.new_status == :view_change))
-
-      # Check state changed
+      # dump/1 is a call, so it is answered after the message is handled
       updated_state = VsrServer.dump(replica1)
       assert updated_state.status == :view_change
       assert updated_state.view_number == 1
       assert updated_state.last_normal_view == 0
 
-      TelemetryHelper.detach(telemetry_ref)
+      # It announced the view change to the other replicas
+      assert [%StartViewChange{view: 1, replica: ^node1_id}] =
+               received_by(node3_id) |> Enum.filter(&match?(%StartViewChange{}, &1))
     end
 
     test "ignores StartViewChange with lower view number", %{

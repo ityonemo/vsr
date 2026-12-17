@@ -50,7 +50,7 @@ defmodule Vsr.MixProject do
         "TELEMETRY_EVENTS.md"
       ],
       groups_for_modules: [
-        "Core": [VsrServer, Vsr.Client, Vsr.Configuration],
+        "Core": [VsrServer, Vsr.Replica, Vsr.Client, Vsr.Configuration],
         "Messages": [
           Vsr.Message,
           Vsr.Message.Request,

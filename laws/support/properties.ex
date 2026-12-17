@@ -17,6 +17,13 @@ defmodule Vsr.Laws.Properties do
     do: log_well_formed?(replica) and executed_prefix?(replica) and last_normal_view?(replica)
 
   @doc """
+  I1 and I2 in their simplest form: `op_number` is the length of the log, and
+  `commit_number` is at most `op_number`.
+  """
+  def counters_consistent?(replica),
+    do: length(replica.log) == replica.op_number and replica.commit_number <= replica.op_number
+
+  @doc """
   I1, I2, I4, I5: the log is numbered `1..op_number`, `commit_number` is at
   most `op_number`, and entry views are at most `view_number` and do not
   decrease along the log.

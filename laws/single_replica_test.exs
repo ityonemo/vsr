@@ -26,14 +26,14 @@ defmodule Vsr.Laws.SingleReplicaTest do
   laws "single replica" do
     Vsr.Laws.Setup.declarations()
 
-    def vsr([replica]), do: replica.state.vsr
+    def vsr([replica]), do: replica.state.vsr.replica
 
     server_law well_formed_and_linearizable,
       servers: [r0: @replica],
       clients: [clients: {Vsr.Laws.Client, :r0}],
       instances: 2,
       turns: 2,
-      invariants: [r0: Properties.well_formed?(state.vsr)],
+      invariants: [r0: Properties.well_formed?(state.vsr.replica)],
       ensures:
         Properties.replies_match?(vsr(servers.r0), clients.clients) and
           Properties.at_most_once?(vsr(servers.r0)),

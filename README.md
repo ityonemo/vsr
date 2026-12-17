@@ -140,7 +140,15 @@ After a test run, check:
 
 ## Architecture
 
-See `SPECIFICATION.md` for detailed VSR protocol specification.
+- `Vsr.Replica` is the protocol: a pure function from a replica and an event
+  to the new replica and the effects to carry out (messages, client replies,
+  writes to stable storage, timers).
+- `VsrServer` is the process that runs a replica and carries out its effects
+  through the application's callbacks.
+- `Vsr.Client` is the client proxy.
+
+See `SPECIFICATION.md` for the protocol, as the paper describes it, and
+`CONFORMANCE.md` for how the code follows it.
 
 Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
 and published on [HexDocs](https://hexdocs.pm). Once published, the docs can

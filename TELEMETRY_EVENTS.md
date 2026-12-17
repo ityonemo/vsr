@@ -44,7 +44,7 @@ Emitted when a node loses leadership.
 
 **Measurements:**
 - `monotonic_time` - Monotonic time when leadership ended
-- `duration` - Duration of leadership (currently 0, to be calculated in future versions)
+- `duration` - How long the node was the primary, in native time units
 
 **Metadata:**
 - `telemetry_span_context` - Same reference from the corresponding `:start` event
@@ -56,7 +56,7 @@ Emitted when a node loses leadership.
 - `commit_number` - Commit number when leadership was lost
 
 **When emitted:**
-- During view changes when transitioning from primary to backup
+- When the node stops being the primary of its view in status normal: it starts a view change, or learns of a later view
 
 ---
 

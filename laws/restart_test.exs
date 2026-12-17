@@ -35,13 +35,15 @@ defmodule Vsr.Laws.RestartTest do
   laws "restart" do
     Vsr.Laws.Setup.declarations()
 
-    def vsr([replica]), do: replica.state.vsr
+    def vsr([replica]), do: replica.state.vsr.replica
 
     def replicas(servers),
       do: Enum.map([servers.r0, servers.r1, servers.r2], &%{state: vsr(&1)})
 
     def safe?(replica),
-      do: Properties.log_well_formed?(replica.vsr) and Properties.executed_prefix?(replica.vsr)
+      do:
+        Properties.log_well_formed?(replica.vsr.replica) and
+          Properties.executed_prefix?(replica.vsr.replica)
 
     server_law restart_safety,
       servers: [r0: @r0, r1: @r1, r2: @r2],

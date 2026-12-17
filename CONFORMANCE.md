@@ -1,15 +1,21 @@
 # VsrServer Conformance
 
-This document records how `VsrServer` (`lib/vsr_server.ex`, with
-`lib/vsr/message.ex` and `lib/vsr/log_entry.ex`) conforms to
-[`SPECIFICATION.md`](SPECIFICATION.md). Section numbers match the
+This document records how `VsrServer` conforms to
+[`SPECIFICATION.md`](SPECIFICATION.md). The protocol is `Vsr.Replica`
+(`lib/vsr/replica.ex`, with `lib/vsr/message.ex` and `lib/vsr/log_entry.ex`),
+a pure function `step/2` from a replica and an event to the new replica and
+the effects to carry out: messages to send, client replies, writes to stable
+storage, and timers. `VsrServer` (`lib/vsr_server.ex`) is the process around
+it, which carries out the effects through the application's callbacks. The
+functions named below are in `lib/vsr/replica.ex` unless stated otherwise. Section numbers match the
 specification's: §6.3 here describes the implementation of §6.3 there.
 
 **The specification is authoritative.** Where the code differs from it, the
 code is faulty, even if the difference was deliberate or looks harmless. The
 only exceptions are the substitutions listed in §0.2.
 
-Line numbers refer to commit `33d3e0e` and are approximate (`~`).
+Line numbers refer to commit `33d3e0e`, before the split into `Vsr.Replica`
+and `VsrServer`, and are approximate (`~`).
 
 ## 0. Conventions
 
@@ -63,7 +69,7 @@ how a replica responds to a protocol message.
 
 | Variable | Status | Notes |
 |---|---|---|
-| `view_number`, `op_number`, `commit_number`, `log`, `client_table`, `last_normal_view` | Conforms | Struct fields of the same names (~726). |
+| `view_number`, `op_number`, `commit_number`, `log`, `client_table`, `last_normal_view` | Conforms | Fields of the same names of `Vsr.Replica`. `log` is the list of entries numbered `1..op_number`; the application's log callbacks are the stable storage behind it. |
 | `status` | Conforms | `:normal`, `:view_change`, plus `:uninitialized` (Substitution). `recovering` is unused once state is durable (SPECIFICATION.md §8). |
 | Log entries with viewstamp | Conforms | `Vsr.LogEntry` records `view`, `op_number` and the REQUEST: `operation`, `client_id`, `request_number`. |
 | `prepare_oks` as sets of replicas | **Corrected** | `prepare_oks` maps each backup to the largest op-number it acknowledged in the current view; the backups that prepared op `n` are those mapped to `n` or more (F2). |
@@ -208,7 +214,7 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Durable state before sending (the correction in SPECIFICATION.md §8) | Conforms | `persist_state/2` is called with `view_number`, `status`, `last_normal_view`, `commit_number` and `do_view_change_sent` before every message, client replies included, and at the end of any callback that changed them, so a restart loses nothing. `load_state/1` restores them at start, `op_number` comes from the log, and the committed operations are replayed into the state machine and the client table. The default callbacks are no-op stubs; Maelstrom keeps the state in a DETS file next to its log (`<node>_state.dets`). `laws/restart_test.exs` checks that a restart changes nothing the model sees. |
+| Durable state before sending (the correction in SPECIFICATION.md §8) | Conforms | `Vsr.Replica.step/2` emits `{:persist, durable_state}`, with `view_number`, `status`, `last_normal_view`, `commit_number` and `do_view_change_sent`, before every message, client replies included, and at the end of any step that changed them, so a restart loses nothing. `VsrServer` carries it out with `persist_state/2`, skipping a write of the state already on disk, before the effects that follow it. `load_state/1` restores them at start, `op_number` comes from the log, and the committed operations are replayed into the state machine and the client table. The default callbacks are no-op stubs; Maelstrom keeps the state in a DETS file next to its log (`<node>_state.dets`). `laws/restart_test.exs` checks that a restart changes nothing the model sees. |
 | Diskless recovery protocol (the paper's, replaced) | Not required | Unsafe as written: SPECIFICATION.md §8. Not implemented, which is now correct. |
 
 ### 8.1 Client recovery
@@ -233,6 +239,8 @@ all pass:
 | `lossy_network_test.exs` `lossy_normal_operation` | Three replicas; three turns, each a write to the primary or a network fault at any replica: the next message it receives is lost, duplicated, or delayed past the one after it. |
 | `lossy_network_test.exs` `lossy_view_change` | Three replicas; two turns, each a network fault or the timeout of any replica. |
 | `client_recovery_test.exs` | Three replicas, one client; four turns, each a write or, once, a client restart that recovers its request number from any two replicas. |
+| `crashes_test.exs` `crashes` | Three replicas; two turns, each a write (to `:r0` or `:r1`), the timeout of any replica, or a crash or recovery of any set of replicas at once. A crashed replica loses every message, timeout and request until it recovers from its disk. |
+| `crashes_test.exs` `partitions` | Three replicas; two turns, each a write (to `:r0` or `:r1`), the timeout of any replica, or the isolation or healing of any set of replicas at once. An isolated replica loses every VSR message until it is healed. |
 
 **What they check.**
 - I1–I5 at every step.
@@ -250,7 +258,10 @@ all pass:
 
 **Limits.**
 - The bounds are small. Three turns of the view-change nemesis exhaust the 14 GB the check is given, so longer runs are unexplored.
-- Lynx delivers messages between two processes in order and loses none. Only `lossy_network_test.exs` adds loss, duplication and reordering, one fault per turn, as `Vsr.Laws.RefinedServer` ("Network faults") describes; there a backup that loses a PREPARE falls behind and catches up by state transfer (§7). Faults combined with writes and view changes in one run are beyond its bounds.
+- Lynx delivers messages between two processes in order and loses none. `lossy_network_test.exs` and `crashes_test.exs` add loss, duplication, reordering, crashes and partitions, as `Vsr.Laws.RefinedServer` ("Network faults") describes; there a backup that loses a PREPARE falls behind and catches up by state transfer (§7).
+  - A fault turn may hit any set of replicas at once, so several replicas crash, or lose messages, in one turn. The one exception is `lossy_normal_operation`, whose three turns fit in memory only with one replica per fault.
+  - Crashes and partitions last until they are undone, so any number of messages in a row are lost. Two turns is the bound: a three-turn crash law, which would crash, recover and carry on, exhausted the machine's memory.
+  - Within two turns a fault can meet at most one write or view change; longer runs that combine them are beyond these bounds.
 - Lynx appears to deliver the messages a replica receives in the order they were sent, so a backup a client asks for its request number has already handled every PREPARE the primary sent before. The laws therefore never see a lagging backup answer, and asking a single replica instead of `f + 1` passes them. The `f + 1` rule rests on the argument in §8.1.
 - The refinement is to a transcription of the model: the Elixir of `Vsr.Laws.Refinement` is checked against `lean/Vrr/Model.lean` by reading, not by proof.
 
