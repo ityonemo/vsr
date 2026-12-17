@@ -32,14 +32,14 @@ defmodule Vsr.Laws.ViewChangeTest do
   laws "view change" do
     Vsr.Laws.Setup.declarations()
 
-    def vsr([replica]), do: replica.state.vsr
+    def vsr([replica]), do: replica.state.vsr.replica
 
     def replicas(servers), do: Enum.map([servers.r0, servers.r1, servers.r2], &%{state: vsr(&1)})
 
     def safe?(replica),
       do:
-        Properties.log_well_formed?(replica.vsr) and
-          Properties.executed_prefix?(replica.vsr)
+        Properties.log_well_formed?(replica.vsr.replica) and
+          Properties.executed_prefix?(replica.vsr.replica)
 
     # Refinement and I1–I5 at every step, and S1 (agreement) and S7
     # (linearizable replies) at the end, over two turns, each a write or the

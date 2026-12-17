@@ -138,6 +138,14 @@ defmodule Vsr.Telemetry do
   end
 
   @doc """
+  The monotonic time, for measuring a span that outlives one function, such
+  as a leadership span. It is 0 when telemetry is compiled out.
+  """
+  defmacro monotonic_time do
+    if @enabled, do: quote(do: System.monotonic_time()), else: 0
+  end
+
+  @doc """
   Execute a telemetry span with proper timing measurements and span context.
 
   The event name will automatically have `[:vsr]` prepended to it.

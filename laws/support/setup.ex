@@ -19,8 +19,11 @@ defmodule Vsr.Laws.Setup do
   fail.
   """
 
+  @doc "The dynamic callbacks of `Vsr.LawKv` and the cut-offs."
   defmacro declarations do
     quote do
+      require Vsr.Laws.Setup
+
       dynamic &Vsr.LawKv.init/1
       dynamic &Vsr.LawKv.handle_call/3
       dynamic &Vsr.LawKv.handle_cast/2
@@ -42,6 +45,16 @@ defmodule Vsr.Laws.Setup do
       dynamic &Vsr.LawKv.persist_state/2
       dynamic &Vsr.LawKv.load_state/1
 
+      Vsr.Laws.Setup.cutoffs()
+    end
+  end
+
+  @doc """
+  The cut-offs alone, for laws over `Vsr.Replica`, which call no callback
+  but `handle_commit/2`.
+  """
+  defmacro cutoffs do
+    quote do
       # Only lists and maps are ever enumerated. Enumerating a MapSet through
       # Enum would make the modules Enum and MapSet depend on each other,
       # which Lynx cannot translate.

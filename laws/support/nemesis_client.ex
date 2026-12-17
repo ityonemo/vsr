@@ -8,8 +8,12 @@ defmodule Vsr.Laws.NemesisClient do
     * `:timeouts` — the replicas whose primary-inactivity timeout it may fire
     * `:restarts` — the replicas it may crash and restart
     * `:writes` — whether it sends writes (default `true`)
-    * `:faults` — the replicas whose next incoming message it may drop,
-      duplicate or delay (`Vsr.Laws.RefinedServer`, "Network faults")
+    * `:faults` — the replicas it may inject network faults and crashes
+      into (`Vsr.Laws.RefinedServer`, "Network faults")
+    * `:fault_kinds` — which (default `[:drop, :duplicate, :delay]`)
+    * `:fault_sets` — `:any` (the default) to inject a fault into any
+      nonempty set of those replicas at once, or `:single` for one replica
+      per turn, which explores far fewer runs
     * `:targets` — the replicas it may send a write to (default `[:r0, :r1]`,
       the primaries of views 0 and 1)
 
@@ -27,8 +31,9 @@ defmodule Vsr.Laws.NemesisClient do
       this is the only way a view change starts.
     * crash and restart one replica in `:restarts`, from its disk
       (`Vsr.Laws.RefinedServer`, "Restarts")
-    * make the network drop, duplicate or delay the next message one replica
-      in `:faults` receives
+    * inject one kind of fault in `:fault_kinds` into a set of the replicas
+      in `:faults` at once (see `:fault_sets`): so one turn may, say, crash
+      two replicas, or make three lose their next message
 
   A request whose primary is replaced or restarted may never be answered, so
   requests wait with a timeout. Lynx lets the timeout expire at any point. A
@@ -47,7 +52,8 @@ defmodule Vsr.Laws.NemesisClient do
       servers: servers,
       timeouts: Keyword.get(opts, :timeouts, []),
       restarts: Keyword.get(opts, :restarts, []),
-      faults: Keyword.get(opts, :faults, []),
+      faults: fault_sets(Keyword.get(opts, :faults, []), Keyword.get(opts, :fault_sets, :any)),
+      fault_kinds: Keyword.get(opts, :fault_kinds, [:drop, :duplicate, :delay]),
       writes: Keyword.get(opts, :writes, true),
       targets: Keyword.get(opts, :targets, [:r0, :r1]),
       request_number: 0,
@@ -84,15 +90,30 @@ defmodule Vsr.Laws.NemesisClient do
     end
   end
 
+  defp signal(client, replicas, :fault) do
+    message = {:law_fault, Lynx.Client.choose(client.fault_kinds)}
+    Enum.each(Lynx.Client.choose(replicas), &send(Map.fetch!(client.servers, &1), message))
+    client
+  end
+
   defp signal(client, replicas, kind) do
     message =
       case kind do
         :timeout -> :"$vsr_primary_inactivity_timeout"
         :restart -> :law_restart
-        :fault -> {:law_fault, Lynx.Client.choose([:drop, :duplicate, :delay])}
       end
 
     send(Map.fetch!(client.servers, Lynx.Client.choose(replicas)), message)
     client
+  end
+
+  defp fault_sets(replicas, :any), do: nonempty_subsets(replicas)
+  defp fault_sets(replicas, :single), do: Enum.map(replicas, &[&1])
+
+  defp nonempty_subsets([]), do: []
+
+  defp nonempty_subsets([first | rest]) do
+    others = nonempty_subsets(rest)
+    [[first] | Enum.map(others, &[first | &1])] ++ others
   end
 end

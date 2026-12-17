@@ -32,7 +32,7 @@ defmodule Vsr.Laws.ClientRecoveryTest do
   laws "client recovery" do
     Vsr.Laws.Setup.declarations()
 
-    def vsr([replica]), do: replica.state.vsr
+    def vsr([replica]), do: replica.state.vsr.replica
 
     def replicas(servers), do: Enum.map([servers.r0, servers.r1, servers.r2], &%{state: vsr(&1)})
 
@@ -45,9 +45,9 @@ defmodule Vsr.Laws.ClientRecoveryTest do
       instances: 1,
       turns: 4,
       invariants: [
-        r0: Properties.well_formed?(state.vsr),
-        r1: Properties.well_formed?(state.vsr),
-        r2: Properties.well_formed?(state.vsr)
+        r0: Properties.well_formed?(state.vsr.replica),
+        r1: Properties.well_formed?(state.vsr.replica),
+        r2: Properties.well_formed?(state.vsr.replica)
       ],
       ensures:
         Properties.agreement?(replicas(servers)) and

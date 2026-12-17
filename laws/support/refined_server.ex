@@ -35,6 +35,16 @@ defmodule Vsr.Laws.RefinedServer do
     * `:delay` — hold it until the following VSR message has been handled,
       then handle it; if none follows, it is lost
 
+  Two more faults last until they are undone, so that any number of messages
+  can be lost in a row:
+
+    * `:crash` — the replica is down: it handles nothing until `:recover`,
+      which restarts it from its disk as `:law_restart` does. Every message,
+      timeout and request that reaches it meanwhile is lost, as is anything
+      in its mailbox.
+    * `:isolate` — the network cuts the replica off: it loses every VSR
+      message it receives until `:heal`, but keeps its state and its timers.
+
   Lynx explores where the fault lands among the replica's deliveries, so
   every message can meet each fault. Every message that is handled is
   checked as any other. A lost message is no step; a duplicate is a message
@@ -46,20 +56,24 @@ defmodule Vsr.Laws.RefinedServer do
   alias Vsr.Laws.Refinement
 
   # `fault` is nil, a pending fault kind, or `{:holding, info}` while delaying.
-  defstruct [:vsr, :args, fault: nil, known: %{}]
+  # `down` is false, `:crashed` or `:isolated`.
+  defstruct [:vsr, :args, fault: nil, down: false, known: %{}]
 
   @impl true
   def init({module, opts} = args) do
     {:ok, vsr} = VsrServer.init({module, opts})
     initial = %{view: 0, status: :normal, log: [], commit: 0, lnv: 0, dvc_sent: false}
 
-    if Refinement.abstract(vsr) != initial,
-      do: exit({:refinement, %{event: :init, post: Refinement.abstract(vsr)}})
+    if Refinement.abstract(vsr.replica) != initial,
+      do: exit({:refinement, %{event: :init, post: Refinement.abstract(vsr.replica)}})
 
     {:ok, %__MODULE__{vsr: vsr, args: args}}
   end
 
+  # A crashed replica answers nothing; the caller's timeout gives up on it.
   @impl true
+  def handle_call(_request, _from, %{down: :crashed} = state), do: {:noreply, state}
+
   def handle_call(request, from, state) do
     start()
 
@@ -70,12 +84,28 @@ defmodule Vsr.Laws.RefinedServer do
   end
 
   @impl true
-  def handle_info(:law_restart, state) do
-    Process.put(:law_log, state.vsr.log)
-    start()
-    {:ok, vsr} = VsrServer.init(state.args)
-    {:noreply, check(state, vsr, :restart)}
-  end
+  def handle_info({:law_fault, :crash}, state), do: {:noreply, %{state | down: :crashed}}
+
+  def handle_info({:law_fault, :recover}, %{down: :crashed} = state),
+    do: {:noreply, restart(%{state | down: false})}
+
+  def handle_info({:law_fault, :isolate}, %{down: false} = state),
+    do: {:noreply, %{state | down: :isolated}}
+
+  def handle_info({:law_fault, :heal}, %{down: :isolated} = state),
+    do: {:noreply, %{state | down: false}}
+
+  # Recovering a replica that is up, or healing one that is not isolated,
+  # changes nothing.
+  def handle_info({:law_fault, kind}, state) when kind in [:recover, :isolate, :heal],
+    do: {:noreply, state}
+
+  # Everything that reaches a crashed replica is lost.
+  def handle_info(_message, %{down: :crashed} = state), do: {:noreply, state}
+
+  def handle_info({:"$vsr", _}, %{down: :isolated} = state), do: {:noreply, state}
+
+  def handle_info(:law_restart, state), do: {:noreply, restart(state)}
 
   def handle_info({:law_fault, kind}, state) when kind in [:drop, :duplicate, :delay],
     do: {:noreply, %{state | fault: kind}}
@@ -100,9 +130,16 @@ defmodule Vsr.Laws.RefinedServer do
     {:noreply, check(state, vsr, {:info, message})}
   end
 
+  defp restart(state) do
+    Process.put(:law_log, state.vsr.log)
+    start()
+    {:ok, vsr} = VsrServer.init(state.args)
+    check(%{state | fault: nil}, vsr, :restart)
+  end
+
   defp deliver(state, {:"$vsr", message} = info) do
     start()
-    received = Refinement.message(message, state.vsr.node_id)
+    received = Refinement.message(message, state.vsr.replica.node_id)
     state = %{state | known: Refinement.learn(state.known, received)}
     {:noreply, vsr} = VsrServer.handle_info(info, state.vsr)
     check(state, vsr, {:info, info}, [received])
@@ -112,11 +149,11 @@ defmodule Vsr.Laws.RefinedServer do
 
   defp check(state, vsr, event, received \\ []) do
     sent = Enum.map(Process.get(:law_outbox), fn {to, m} -> Refinement.message(m, to) end)
-    pre = Refinement.abstract(state.vsr)
-    post = Refinement.abstract(vsr)
+    pre = Refinement.abstract(state.vsr.replica)
+    post = Refinement.abstract(vsr.replica)
 
     step = %{
-      config: Refinement.config(vsr),
+      config: Refinement.config(vsr.replica),
       pre: pre,
       post: post,
       sent: sent,
@@ -132,6 +169,6 @@ defmodule Vsr.Laws.RefinedServer do
     # shows the step.
     if not ok, do: exit({:refinement, %{event: event, pre: pre, post: post, sent: sent}})
 
-    %{state | vsr: vsr, known: Refinement.forget(state.known, vsr.view_number)}
+    %{state | vsr: vsr, known: Refinement.forget(state.known, vsr.replica.view_number)}
   end
 end
