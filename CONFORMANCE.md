@@ -191,7 +191,7 @@ how a replica responds to a protocol message.
 | Rule | Status | Notes |
 |---|---|---|
 | Case 1 (gap in current view) | **Missing** | F23. |
-| Case 2 (later view: truncate to `commit_number`, move to the view) | **Missing** | GET-STATE is sent only on a log conflict, without truncating (~1197). |
+| Case 2 (later view: move to the view in `view-change`, keep the log until NEW-STATE, then replace what follows `commit_number`; the correction in SPECIFICATION.md §7) | **Missing** | GET-STATE is sent only on a log conflict (~1197). The code does not truncate early, so the paper's bug does not arise, but it does not wait in `view-change` either. |
 | Answer only while `normal` in view `v` | **Fault (suspected)** | `get_state_impl` (~1280) answers in any status and any view (F10). |
 | Log suffix only | **Fault (deviation)** | Sends a snapshot (F19). |
 | Never move `view_number` or `commit_number` backwards | **Fault (suspected)** | `new_state_impl` (~1339) accepts `view >= view_number` and overwrites `commit_number` (F10). |

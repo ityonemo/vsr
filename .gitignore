@@ -14,3 +14,11 @@ store/
 
 # Environment
 .envrc
+
+# Lean build output
+lean/.lake/
+
+# Lynx scratch output and crash dumps
+tmp/
+erl_crash.dump
+

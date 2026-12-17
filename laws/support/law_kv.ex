@@ -1,0 +1,98 @@
+defmodule Vsr.LawKv do
+  @moduledoc """
+  A key-value service on `VsrServer`, for the formal-verification laws in
+  `laws/`.
+
+  It differs from `Vsr.ListKv` only in how replicas address each other. In a
+  Lynx server law the servers are started by the law and cannot learn each
+  other's pids at init. So node ids are atoms (`:r0`, `:r1`, ...), which
+  can be sorted to choose the primary (Lynx does not allow ordering pids),
+  and `send_vsr/3` looks the destination's pid up in a peer map that clients
+  install with `install_peers/2` before they send any request.
+
+  The log is an in-memory list (CONFORMANCE.md §0.2, "Durability").
+  """
+
+  use VsrServer
+
+  defstruct data: %{}, peers: %{}
+
+  @type t :: %__MODULE__{data: map(), peers: %{atom() => pid()}}
+
+  @doc """
+  Installs the map from node id to pid. Synchronous, so that once it returns
+  the replica can address every other replica.
+  """
+  def install_peers(server, peers), do: GenServer.call(server, {:install_peers, peers}, :infinity)
+
+  @doc """
+  Sends a client request with client id and request number, and waits for
+  the reply, by default indefinitely.
+  """
+  def request(server, client_id, request_number, operation, timeout \\ :infinity) do
+    GenServer.call(
+      server,
+      {:client_request, %{client_id: client_id, request_id: request_number}, operation},
+      timeout
+    )
+  end
+
+  @doc """
+  The sequential specification of the service: applies one operation to the
+  data and returns the new data and the result.
+  """
+  def apply_operation(data, {:read, key}), do: {data, {:ok, :maps.get(key, data, nil)}}
+  def apply_operation(data, {:write, key, value}), do: {:maps.put(key, value, data), :ok}
+
+  def apply_operation(data, {:cas, key, from, to}) do
+    if :maps.get(key, data, nil) == from,
+      do: {:maps.put(key, to, data), :ok},
+      else: {data, {:error, :cas_failed}}
+  end
+
+  # VsrServer callbacks
+  #
+  # The callbacks use `:maps` and plain recursion rather than `Map` and `Enum`.
+  # Lynx resolves the function values that `Enum` invokes to every dynamically
+  # called function, these callbacks included, so a callback that reached
+  # `Enum` would make the two modules depend on each other, which Lynx cannot
+  # translate.
+
+  def init(_opts), do: {:ok, [], %__MODULE__{}}
+
+  def handle_call({:install_peers, peers}, _from, state),
+    do: {:reply, :ok, %{state | peers: peers}}
+
+  def handle_call({:client_request, client_info, operation}, from, state),
+    do: {:noreply, state, {:client_request, :maps.put(:reply_to, from, client_info), operation}}
+
+  def handle_commit(operation, state) do
+    {data, result} = apply_operation(state.data, operation)
+    {%{state | data: data}, result}
+  end
+
+  def send_vsr(node_id, message, state), do: send(:maps.get(node_id, state.peers), {:"$vsr", message})
+
+  def send_reply(%{reply_to: reply_to}, reply, _vsr_state), do: GenServer.reply(reply_to, reply)
+
+  def get_state(state), do: state.data
+  def set_state(state, data), do: %{state | data: data}
+
+  def log_append(log, entry), do: log ++ [entry]
+
+  def log_fetch([], _op_number), do: {:error, :not_found}
+  def log_fetch([%{op_number: op_number} = entry | _], op_number), do: {:ok, entry}
+  def log_fetch([_ | rest], op_number), do: log_fetch(rest, op_number)
+
+  def log_get_all(log), do: log
+
+  def log_get_from([], _op_number), do: []
+
+  def log_get_from([entry | rest], op_number) when entry.op_number >= op_number,
+    do: [entry | log_get_from(rest, op_number)]
+
+  def log_get_from([_ | rest], op_number), do: log_get_from(rest, op_number)
+  def log_length(log), do: length(log)
+  def log_replace(_log, entries), do: entries
+  def log_clear(_log), do: []
+end

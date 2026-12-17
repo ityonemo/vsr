@@ -10,6 +10,7 @@ defmodule Vsr.MixProject do
       deps: deps(),
       elixirc_paths: elixirc_paths(Mix.env()),
       elixirc_options: elixirc_options(Mix.env()),
+      test_paths: test_paths(Mix.env()),
       aliases: aliases(),
       description: description(),
       package: package(),
@@ -98,7 +99,12 @@ defmodule Vsr.MixProject do
 
   def elixirc_paths(:test), do: ["lib", "test/_support", "maelstrom-adapter"]
   def elixirc_paths(:maelstrom), do: ["lib", "maelstrom-adapter", "test/_support"]
+  def elixirc_paths(:lynx), do: ["lib", "laws/support"]
   def elixirc_paths(_), do: ["lib"]
+
+  # Formal-verification laws run with `MIX_ENV=lynx mix test`.
+  defp test_paths(:lynx), do: ["laws"]
+  defp test_paths(_), do: ["test"]
 
   defp elixirc_options(_env), do: []
 
@@ -107,7 +113,8 @@ defmodule Vsr.MixProject do
     [
       {:telemetry, "~> 1.0"},
       {:mox, "~> 1.0", only: :test},
-      {:ex_doc, "~> 0.34", only: :dev, runtime: false}
+      {:ex_doc, "~> 0.34", only: :dev, runtime: false},
+      {:lynx, "~> 0.4.0", only: :lynx}
     ] ++ mcp_tools()
   end
 

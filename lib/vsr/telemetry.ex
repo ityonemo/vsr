@@ -1,4 +1,6 @@
 defmodule Vsr.Telemetry do
+  @enabled Application.compile_env(:vsr, :telemetry, true)
+
   @moduledoc """
   Telemetry instrumentation for VSR protocol operations.
 
@@ -77,6 +79,14 @@ defmodule Vsr.Telemetry do
         end,
         nil
       )
+
+  ## Compiling telemetry out
+
+  `execute/4` and `span/4` are macros (callers must `require Vsr.Telemetry`).
+  With `config :vsr, telemetry: false` they compile to nothing: no event is
+  emitted and their arguments are never evaluated, while `span/4` still runs
+  its function. The formal-verification build (`MIX_ENV=lynx`) uses this, as
+  the Lynx model of the Erlang runtime has no `:telemetry` handler table.
   """
 
   @doc """
@@ -105,8 +115,24 @@ defmodule Vsr.Telemetry do
         %{custom_field: "value"}
       )
   """
-  @spec execute([atom()], map(), map(), map()) :: :ok
-  def execute(event, state, measurements, extra_metadata \\ %{}) do
+  defmacro execute(event, state, measurements, extra_metadata \\ Macro.escape(%{})) do
+    if @enabled do
+      quote do
+        Vsr.Telemetry.__execute__(
+          unquote(event),
+          unquote(state),
+          unquote(measurements),
+          unquote(extra_metadata)
+        )
+      end
+    else
+      discard([event, state, measurements, extra_metadata], :ok)
+    end
+  end
+
+  @doc false
+  @spec __execute__([atom()], map(), map(), map()) :: :ok
+  def __execute__(event, state, measurements, extra_metadata) do
     metadata = Map.merge(common_metadata(state), extra_metadata)
     :telemetry.execute([:vsr | event], measurements, metadata)
   end
@@ -152,8 +178,24 @@ defmodule Vsr.Telemetry do
   - `telemetry_span_context` - Unique reference for correlating start/stop events
   - Any additional metadata provided
   """
-  @spec span([atom()], map(), map(), (-> result)) :: result when result: term()
-  def span(event, state, extra_metadata \\ %{}, fun) do
+  defmacro span(event, state, extra_metadata, fun) do
+    if @enabled do
+      quote do
+        Vsr.Telemetry.__span__(
+          unquote(event),
+          unquote(state),
+          unquote(extra_metadata),
+          unquote(fun)
+        )
+      end
+    else
+      discard([event, state, extra_metadata], quote(do: unquote(fun).()))
+    end
+  end
+
+  @doc false
+  @spec __span__([atom()], map(), map(), (-> result)) :: result when result: term()
+  def __span__(event, state, extra_metadata, fun) do
     metadata =
       state
       |> common_metadata()
@@ -181,6 +223,38 @@ defmodule Vsr.Telemetry do
       op_number: state.op_number,
       commit_number: state.commit_number
     }
+  end
+
+  # When telemetry is compiled out, the instrumentation arguments must not be
+  # evaluated (they call functions such as `inspect/1` and `System.monotonic_time/0`).
+  # The caller's variables they mention are still referenced, so that compiling
+  # them out does not produce unused-variable warnings.
+  defp discard(args, result) do
+    case caller_variables(args) do
+      [] ->
+        result
+
+      variables ->
+        quote do
+          _ = {unquote_splicing(variables)}
+          unquote(result)
+        end
+    end
+  end
+
+  defp caller_variables(ast) do
+    {_, variables} =
+      Macro.prewalk(ast, [], fn
+        {name, _meta, context} = variable, acc when is_atom(name) and is_atom(context) ->
+          if String.starts_with?(Atom.to_string(name), "_"),
+            do: {variable, acc},
+            else: {variable, [variable | acc]}
+
+        other, acc ->
+          {other, acc}
+      end)
+
+    Enum.uniq_by(variables, fn {name, _meta, context} -> {name, context} end)
   end
 
   defp is_primary?(%{view_number: view, cluster_size: size, node_id: node_id, replicas: replicas}) do

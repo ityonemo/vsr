@@ -20,6 +20,11 @@ leaves a detail implicit ("the presentation ignores minor details", VRR §4.1,
 **(refinement)**. A refinement only makes explicit what the paper's
 correctness argument [VRR §8] already relies on. It never adds behaviour.
 
+In one place the paper's rule as written loses committed operations, and
+this document departs from it. That rule is marked **(correction)**, with the
+counterexample that makes it necessary. A correction changes as little as
+possible, so that the argument of VRR §8 goes through.
+
 How a particular implementation conforms to this specification is recorded
 separately, in [`CONFORMANCE.md`](CONFORMANCE.md), which follows the same
 section numbering.
@@ -386,22 +391,50 @@ catch up. There are two cases:
    its `op_number`.
 2. **It has heard about a later view `w`.** It needs the requests after its
    latest committed request, because requests after that may have been
-   reordered by the view change. It sets `op_number := commit_number`,
-   removes all entries after that from its log, and moves to view `w`
-   **(refinement: the replica must be in view `w` to have its GET-STATE
-   answered, below)**.
+   reordered by the view change. The paper has it set
+   `op_number := commit_number` and remove all entries after that from its
+   log at once. **(correction)** Instead it moves to view `w` with `status`
+   `view-change`, leaving `last_normal_view`, its log and `op_number` as they
+   are, and asks for the requests after its `commit_number`. It replaces the
+   entries after `commit_number` only when the NEW-STATE arrives, and only
+   then becomes `normal` in `w`. Being in view `w` is what lets its
+   GET-STATE be answered, below.
 
-It then sends GET-STATE `v, n', i` to one of the other replicas, where `v` is
-its `view_number` and `n'` its `op_number`.
+   *Why.* With the paper's rule a replica can shorten its log while that
+   log may still be chosen in a view change, which loses a committed
+   operation. With `n = 5` and replicas A–E:
+   1. In view `w0` with primary A, op `e` is prepared by A, B and D, and A
+      commits it.
+   2. A view change to `w > w0` succeeds through a quorum that includes D,
+      so START-VIEW for `w` carries `e`. A, C and E do not receive it.
+   3. B, still `normal` in `w0`, receives a PREPARE for `w`. It truncates
+      its log to its `commit_number`, which is before `e`, and moves to `w`.
+   4. B, C and E time out and run a view change to `w + 1` without A or D.
+      None of the three has `e` in its log any more, so view `w + 1` starts
+      without it, although A committed it.
+
+   Keeping the log until NEW-STATE arrives keeps B's DO-VIEW-CHANGE truthful
+   about what B accepted in `w0`. Remaining in `view-change` keeps B from
+   taking part in `w` with a log that `w` did not give it.
+
+The replica then sends GET-STATE `v, n', i` to one of the other replicas.
+Here `v` is its `view_number`, and `n'` is its `op_number` in case 1 and its
+`commit_number` in case 2.
 
 A replica answers a GET-STATE only if its `status` is `normal` and it is in
 view `v`. It sends NEW-STATE `v, l, n, k`, where `l` is its log after `n'`,
 `n` its `op_number` and `k` its `commit_number`.
 
-On NEW-STATE `v, l, n, k`: if the receiver is still in view `v` and its
-`op_number` is still `n'` **(refinement)**, it appends `l` to its log, sets
-`op_number := n`, updates `client_table`, and executes committed operations
-up to `k` as in §5.5. State transfer never moves `view_number` or
+On NEW-STATE `v, l, n, k`, if the receiver is still in view `v` **(refinement)**:
+
+- In case 1, if its `op_number` is still `n'` and its `status` is `normal`, it
+  appends `l` to its log and sets `op_number := n`.
+- In case 2, if its `commit_number` is still `n'` and its `status` is
+  `view-change`, it replaces the entries after `n'` with `l`, sets
+  `op_number := n`, `last_normal_view := v` and `status := normal`.
+
+In both cases it then updates `client_table` and executes committed
+operations up to `k` as in §5.5. State transfer never moves `view_number` or
 `commit_number` backwards.
 
 ---
@@ -476,9 +509,10 @@ some replica executed op `n` while in view `w`.
 Checked after every step:
 
 - **I1–I6** (§3.1).
-- **M1** `view_number` never decreases.
-- **M2** `commit_number` never decreases, and executed operations are never
-  undone.
+- **M1** `view_number` never decreases while the replica is up. A crash loses
+  it (§8); S8 states what recovery restores.
+- **M2** `commit_number` never decreases while the replica is up, and
+  executed operations are never undone.
 - **M3** While a replica stays `normal` in one view, its log only grows: each
   step extends the previous log.
 
@@ -489,8 +523,10 @@ Checked after every step:
   operations in the same order.
 - **S2 Survival of committed operations.** If op `n` is committed in view `w`
   with request `m`, then every replica that is `normal` in any view
-  `w' >= w` has `m` at position `n` of its log. Every committed operation
-  survives into all later views in its assigned position [VRR §8.1].
+  `w' > w` has `m` at position `n` of its log. Every committed operation
+  survives into all later views in its assigned position [VRR §8.1]. (In view
+  `w` itself, a backup may be normal and still lack op `n`. It gets it
+  through PREPAREs or state transfer.)
 - **S3 Quorum.** When op `n` is committed in view `w`, at least `f + 1`
   different replicas have that request at position `n` of their logs.
 - **S4 One history per view.** Only `primary(w)` assigns op-numbers in view
