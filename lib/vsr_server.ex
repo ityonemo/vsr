@@ -61,13 +61,11 @@ defmodule VsrServer do
           {state, result}
       end
     end
-
-    @impl VsrServer
-    def send_reply(from, reply, state) do
-      # Send reply back to client
-      GenServer.reply(from, reply)
-    end
   end
+
+  # A client sends requests through a `Vsr.Client` proxy:
+  {:ok, client} = Vsr.Client.start_link(replicas: [:r1, :r2, :r3])
+  :ok = Vsr.Client.request(client, {:write, "key", "value"})
   ```
 
   ## State Machine Implementation
@@ -206,52 +204,25 @@ defmodule VsrServer do
   **Incoming** messages are delivered via `VsrServer.vsr_send/2` after your
   custom transport receives and deserializes them.
 
-  ## Client Request Handling
+  ## Clients
 
-  For client requests, use the `send_reply/3` callback to reply back to clients:
+  Clients talk to the group through `Vsr.Client`, the client proxy of the
+  specification (§5.7). A client sends `Vsr.Message.Request` to the primary;
+  backups ignore requests. The primary drops a request older than the
+  client's latest, re-sends the REPLY of the latest if it has executed, and
+  otherwise processes it.
+
+  When a request executes, the primary calls `send_reply/3` with the client
+  id and a `Vsr.Message.Reply`. The default sends `{:"$vsr_reply", reply}` to
+  the client id as a process or registered name, which is what `Vsr.Client`
+  expects. Override it when clients are reached some other way:
 
   ```elixir
   @impl VsrServer
-  def send_reply(from, reply, state) do
-    case from do
-      # Standard GenServer from tuple (Erlang distribution)
-      {pid, ref} when is_pid(pid) and is_reference(ref) ->
-        GenServer.reply(from, reply)
-
-      # Custom from (e.g., HTTP request context)
-      %{conn: conn, request_id: req_id} ->
-        send_http_response(conn, req_id, reply)
-
-      # JSON-RPC from
-      %{"node" => node_id, "from" => client_ref} ->
-        send_json_rpc_reply(node_id, client_ref, reply)
-    end
+  def send_reply(client_id, %Vsr.Message.Reply{} = reply, state) do
+    MyTransport.send(client_id, reply)
   end
   ```
-
-  ## Client Request Deduplication
-
-  VsrServer provides automatic deduplication for client requests using
-  `client_id` and `request_id`:
-
-  ```elixir
-  # In your client API
-  def write(vsr_pid, key, value) do
-    client_id = :my_client_1
-    request_id = System.unique_integer([:positive])
-
-    VsrServer.client_request(vsr_pid,
-      {:write, key, value},
-      client_id: client_id,
-      request_id: request_id
-    )
-  end
-  ```
-
-  Multiple identical requests (same `client_id` and `request_id`) will:
-  - Be processed once
-  - All waiting callers receive the same result
-  - Prevent duplicate operations
 
   ## Configuration Options
 
@@ -347,8 +318,8 @@ defmodule VsrServer do
     {:ok, replica3} = start_replica(:r3, 3)
 
     # Perform operation
-    result = VsrServer.client_request(replica1, {:write, "key", "value"})
-    assert result == :ok
+    {:ok, client} = Vsr.Client.start_link(replicas: [:r1, :r2, :r3])
+    assert :ok == Vsr.Client.request(client, {:write, "key", "value"})
 
     # Check state is replicated
     state1 = VsrServer.dump(replica1)
@@ -365,7 +336,11 @@ defmodule VsrServer do
   require Vsr.Telemetry
 
   alias Vsr.Telemetry
-  alias Vsr.Message.ClientRequest
+  alias Vsr.Configuration
+  alias Vsr.Message.GetRequestNumber
+  alias Vsr.Message.Reply
+  alias Vsr.Message.RequestNumber
+  alias Vsr.Message.Request
   alias Vsr.Message.Prepare
   alias Vsr.Message.PrepareOk
   alias Vsr.Message.Commit
@@ -374,7 +349,6 @@ defmodule VsrServer do
   alias Vsr.Message.StartView
   alias Vsr.Message.GetState
   alias Vsr.Message.NewState
-  alias Vsr.Message.Heartbeat
   alias Vsr.LogEntry
 
   defmacro __using__(opts) do
@@ -494,10 +468,25 @@ defmodule VsrServer do
       end
 
       @doc false
-      # the default implementation for send_reply uses GenServer.reply for standard Erlang distribution.
-      def send_reply(from, reply, _vsr_state) do
-        GenServer.reply(from, reply)
+      # the default implementation for send_reply sends the REPLY to the client id as a
+      # process or registered name, as `Vsr.Client` expects. A client that is gone loses it.
+      def send_reply(client_id, reply, _vsr_state) when is_pid(client_id) do
+        send(client_id, {:"$vsr_reply", reply})
       end
+
+      def send_reply(client_id, reply, _vsr_state) do
+        case GenServer.whereis(client_id) do
+          nil -> :ok
+          pid -> send(pid, {:"$vsr_reply", reply})
+        end
+      end
+
+      @doc false
+      # the default implementation keeps nothing: a replica that restarts starts over.
+      def persist_state(_durable_state, _vsr_state), do: :ok
+
+      @doc false
+      def load_state(_vsr_state), do: nil
 
       defoverridable child_spec: 1,
                      handle_call: 3,
@@ -509,23 +498,13 @@ defmodule VsrServer do
                      handle_commit: 2,
                      send_vsr: 3,
                      monitor_node: 3,
-                     send_reply: 3
+                     send_reply: 3,
+                     persist_state: 2,
+                     load_state: 1
     end
   end
 
   # insert docs here.
-  @typedoc """
-  A client request that does not expect a reply.  This should be used sparingly, typically, it is
-  better to produce a synchronous reply, even if the response is just an `:ok` acknowledgement.
-  """
-  @type client_request_noreply :: {:client_request, term()}
-  @typedoc """
-  A client request that expects a reply.  The `from` parameter is typically a `GenServer.from()` term,
-  if the cluster communicates using Erlang distribution.  If it does not, you may encode the `from`
-  parameter in a way that is appropriate for the communication protocol used by the cluster.
-  """
-  @type client_request :: client_request_noreply | {:client_request, from :: term(), term()}
-
   @doc """
   Invoked when the server is started. `start_link/3` or `start/3` will
   block until it returns.
@@ -548,20 +527,17 @@ defmodule VsrServer do
             when state: term, log: term
 
   @doc """
-  Invoked to handle synchronous `call/3` messages.  Generally, initiating operations
-  on the state machine that VSR wraps should be done through this callback.
+  Invoked to handle synchronous `call/3` messages.
 
   See `c:GenServer.handle_call/3` for general information about this callback.
-
-  To initiate a VSR request, use the `:client_request` tuple.
+  Operations reach the state machine through `Vsr.Client`, not this callback.
   """
   @callback handle_call(request :: term, GenServer.from(), state :: term) ::
               {:reply, reply, new_state}
               | {:reply, reply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request_noreply}
+                 timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:stop, reason, reply, new_state}
               | {:stop, reason, new_state}
             when reply: term, new_state: term, reason: term
@@ -571,16 +547,12 @@ defmodule VsrServer do
 
   See `c:GenServer.handle_cast/2` for general information about this callback.
 
-  To initiate a VSR request, pass the `:client_request` tuple.  You may use a `from` argument
-  in the tuple that has been created by a previous call and stored in the server state.
-
   This callback is optional. If one is not implemented, the server will fail
   if a cast is performed against it.
   """
   @callback handle_cast(request :: term, state :: term) ::
               {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:stop, reason :: term, new_state}
             when new_state: term
 
@@ -596,8 +568,7 @@ defmodule VsrServer do
   """
   @callback handle_info(msg :: :timeout | term, state :: term) ::
               {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg :: term} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg :: term}}
               | {:stop, reason :: term, new_state}
             when new_state: term
 
@@ -613,8 +584,7 @@ defmodule VsrServer do
   """
   @callback handle_continue(continue_arg, state :: term) ::
               {:noreply, new_state}
-              | {:noreply, new_state,
-                 timeout | :hibernate | {:continue, continue_arg} | client_request}
+              | {:noreply, new_state, timeout | :hibernate | {:continue, continue_arg}}
               | {:stop, reason :: term, new_state}
             when new_state: term, continue_arg: term
 
@@ -720,13 +690,53 @@ defmodule VsrServer do
   @callback log_clear(log :: term) :: new_log :: term
 
   @doc """
-  Sends a reply to a client.
+  Sends a message to a client, addressed by its client id: a REPLY
+  (SPECIFICATION.md §5.4), or the answer to a restarted client asking for its
+  latest request number (§8.1).
 
-  The default implementation uses `GenServer.reply/2` for standard Erlang distribution.
-  Override this for custom communication protocols where the `from` parameter
-  needs to be handled differently (e.g., encoded node references, message passing).
+  The default sends `{:"$vsr_reply", message}` to the client id as a process
+  or registered name, as `Vsr.Client` expects. Override it when clients are
+  reached by another transport.
   """
-  @callback send_reply(from :: term, reply :: term, inner_state :: term) :: term
+  @callback send_reply(
+              client_id :: term,
+              message :: Vsr.Message.Reply.t() | Vsr.Message.RequestNumber.t(),
+              inner_state :: term
+            ) :: term
+
+  @typedoc """
+  The replica state that must reach stable storage before the replica sends
+  any message (SPECIFICATION.md §8). The log is made durable through the
+  `log_*` callbacks.
+  """
+  @type durable_state :: %{
+          view_number: non_neg_integer(),
+          status: :normal | :view_change,
+          last_normal_view: non_neg_integer(),
+          commit_number: non_neg_integer()
+        }
+
+  @doc """
+  Writes the durable state to stable storage.
+
+  VsrServer calls this before it sends any message, client replies included,
+  with the state that message reflects, and sends only once it returns: the
+  write must be durable when it returns. Implementations may skip a write
+  when the state is unchanged.
+
+  The default does nothing, so a replica that restarts starts over. That is
+  safe only while no replica ever restarts; see SPECIFICATION.md §8.
+  """
+  @callback persist_state(durable_state :: durable_state(), inner_state :: term) :: term
+
+  @doc """
+  Reads the durable state last written by `c:persist_state/2`, when the
+  replica starts. Returns `nil` for a replica that has never written any.
+
+  On a restart VsrServer takes `op_number` from the log and re-applies the
+  committed operations to the state machine through `c:handle_commit/2`.
+  """
+  @callback load_state(inner_state :: term) :: durable_state() | nil
 
   @enforce_keys [:module]
   defstruct @enforce_keys ++
@@ -740,8 +750,10 @@ defmodule VsrServer do
                 view_number: 0,
                 op_number: 0,
                 commit_number: 0,
-                prepare_ok_count: %{},
-                view_change_votes: %{},
+                prepare_oks: %{},
+                start_view_changes: [],
+                do_view_changes: %{},
+                do_view_change_sent: false,
                 last_normal_view: 0,
                 heartbeat_timer_ref: nil,
                 primary_inactivity_timer_ref: nil,
@@ -756,13 +768,9 @@ defmodule VsrServer do
   # implementations of vsr_server, they should not depend on access to this information.
 
   @type node_id :: term
-  @typep request_id :: non_neg_integer
-  # Waiters can be GenServer.from tuples or custom from terms (e.g., Maelstrom maps)
-  @typep client_processing :: {:processing, request_id, waiters :: [term()]}
-  @typep client_cached :: {:cached, request_id, result :: term}
-  @typep client_entry :: client_processing | client_cached
-
-  defguardp client_entry_request_id(entry) when elem(entry, 1)
+  # For each client, its latest request number and, once that request has
+  # executed, its result (SPECIFICATION.md §3).
+  @typep client_entry :: {non_neg_integer(), :pending | {:executed, result :: term()}}
 
   @opaque state :: %__MODULE__{
             module: atom(),
@@ -775,10 +783,10 @@ defmodule VsrServer do
             view_number: non_neg_integer(),
             op_number: non_neg_integer(),
             commit_number: non_neg_integer(),
-            prepare_ok_count: %{
-              optional({non_neg_integer(), non_neg_integer()}) => non_neg_integer()
-            },
-            view_change_votes: map(),
+            prepare_oks: %{optional(node_id()) => non_neg_integer()},
+            start_view_changes: [node_id()],
+            do_view_changes: %{optional(node_id()) => term()},
+            do_view_change_sent: boolean(),
             last_normal_view: non_neg_integer(),
             heartbeat_timer_ref: reference() | nil,
             primary_inactivity_timer_ref: reference() | nil,
@@ -819,11 +827,36 @@ defmodule VsrServer do
     end
   end
 
-  @settable_fields ~w[view_number op_number commit_number prepare_ok_count view_change_votes last_normal_view heartbeat_timer_ref
+  @durable_fields [:view_number, :status, :last_normal_view, :commit_number, :do_view_change_sent]
+
+  @settable_fields ~w[view_number op_number commit_number last_normal_view heartbeat_timer_ref
   primary_inactivity_timer_ref primary_inactivity_timeout view_change_timeout heartbeat_interval status]a
   defp initialize_other_state({state, opts}) do
     {vsr_state_fields, maybe_inner_opts} = Keyword.split(opts, @settable_fields)
     {struct!(state, vsr_state_fields), maybe_inner_opts}
+  end
+
+  # SPECIFICATION.md §8 (correction): a restarted replica carries on from the
+  # state it wrote before it last sent anything.
+  defp restore_durable_state(state) do
+    case state.module.load_state(state.inner) do
+      nil ->
+        state
+
+      durable ->
+        state
+        |> struct!(Map.take(durable, @durable_fields))
+        |> Map.put(:op_number, get_log_length(state))
+        |> replay_committed()
+    end
+  end
+
+  # The state machine and the client table are in-memory caches of the log:
+  # rebuild them by executing the committed prefix again, without replies.
+  defp replay_committed(state) do
+    %{state | commit_number: 0}
+    |> apply_committed_operations(state.commit_number, false)
+    |> rebuild_client_table()
   end
 
   defp do_inner_init({state, opts}) do
@@ -835,11 +868,13 @@ defmodule VsrServer do
 
       {:ok, log, inner_state} ->
         %{state | inner: inner_state, log: log}
+        |> restore_durable_state()
         |> start_timers
         |> then(&{:ok, &1})
 
       {:ok, log, inner_state, extra} ->
         %{state | inner: inner_state, log: log}
+        |> restore_durable_state()
         |> start_timers
         |> then(&{:ok, &1, extra})
 
@@ -880,7 +915,12 @@ defmodule VsrServer do
   """
   def set_log(server, log), do: GenServer.cast(server, {:"$vsr_set_log", log})
 
-  def set_log_impl(log, state), do: {:noreply, start_timers(%{state | log: log})}
+  def set_log_impl(log, state) do
+    %{state | log: log}
+    |> restore_durable_state()
+    |> start_timers()
+    |> then(&{:noreply, &1})
+  end
 
   defp do_set_cluster(state, node_id, replicas, cluster_size) do
     # Create MapSet from replicas, excluding the current node_id
@@ -894,6 +934,7 @@ defmodule VsrServer do
     actual_cluster_size = cluster_size || MapSet.size(replicas_set) + 1
 
     Process.put(:"$vsr_node_id", node_id)
+    Process.put(:"$vsr_configuration", [node_id | MapSet.to_list(replicas_set)])
 
     Logger.info(
       "VSR cluster configured: node_id=#{node_id}, size=#{actual_cluster_size}, replicas=#{inspect(MapSet.to_list(replicas_set))}"
@@ -918,6 +959,13 @@ defmodule VsrServer do
 
   def node_id(server), do: GenServer.call(server, :"$vsr_node_id")
 
+  @doc """
+  The node ids of every replica in the group, this one included, from inside a
+  VSR server's own callbacks.
+  """
+  def configuration,
+    do: Process.get(:"$vsr_configuration") || raise("not running in a VSR server context")
+
   defp node_id_impl(state) do
     {:reply, state.node_id, state}
   end
@@ -940,161 +988,84 @@ defmodule VsrServer do
 
   # VSR Protocol Implementation
 
-  # client request handling.
-  # - if the node is not primary, wrap the client request in a ClientRequest struct and send
-  #   it as a VSR message to the primary node.
-  # - if the node is primary, wrap it into a ClientRequest struct and tail-call.
-  #
-  # REPLIES:
-  # replica nodes are responsible for sending replies to the client WHEN the operation is
-  # committed, and they must detect that they are the source of the operation.
-  # The primary node is responsible for sending replies to the client once the commit
-  # message has been transmitted.
+  # §5.2: only a normal primary processes requests; backups ignore them, and
+  # the client re-sends to every replica if it gets no reply.
+  defp request_impl(%Request{} = request, state) do
+    if normal_primary?(state) do
+      case Map.fetch(state.client_table, request.client_id) do
+        # An older request: drop it.
+        {:ok, {recorded, _}} when request.request_number < recorded ->
+          {:noreply, state}
 
-  defp client_request_impl(operation, from, state) do
-    # this function should be a three-arity function.
-    # perform wrapping into the ClientRequest struct (and sending or tail-calling) here.
+        # The recorded request, already executed: re-send its REPLY.
+        {:ok, {recorded, {:executed, result}}} when request.request_number == recorded ->
+          send_reply(state, request.client_id, request.request_number, result)
+          {:noreply, state}
 
-    # Extract client deduplication info from from parameter if it's a map
-    {client_id, request_id} =
-      case from do
-        %{client_id: cid, request_id: rid} -> {cid, rid}
-        _ -> {nil, nil}
+        # The recorded request, not yet executed: drop it.
+        {:ok, {recorded, :pending}} when request.request_number == recorded ->
+          {:noreply, state}
+
+        _ ->
+          process_new_request(request, state)
       end
-
-    if primary?(state) do
-      # If we are primary, wrap into ClientRequest and tail-call the struct version
-      client_request = %ClientRequest{
-        operation: operation,
-        from: from,
-        client_id: client_id,
-        request_id: request_id
-      }
-
-      client_request_impl(client_request, state)
     else
-      # If we are not primary, wrap and send to primary node
-      primary_node = primary(state)
-
-      client_request = %ClientRequest{
-        operation: operation,
-        from: from,
-        client_id: client_id,
-        request_id: request_id
-      }
-
-      send_to(state, primary_node, client_request)
       {:noreply, state}
     end
   end
 
-  defp client_request_impl(
-         %ClientRequest{
-           operation: operation,
-           from: from,
-           client_id: client_id,
-           request_id: request_id
-         },
-         state
-       ) do
-    # During network partitions or view changes, a ClientRequest may be forwarded to a node
-    # that was primary when the message was sent but is no longer primary when received.
-    # Handle this gracefully by checking current primary status and forwarding if needed.
-    if not primary?(state) do
-      primary_node = primary(state)
-
-      client_request = %ClientRequest{
-        operation: operation,
-        from: from,
-        client_id: client_id,
-        request_id: request_id
-      }
-
-      send_to(state, primary_node, client_request)
-      {:noreply, state}
-    else
-      cond do
-        state.status != :normal ->
-          maybe_send_reply({:error, :not_primary}, from, state)
-          {:noreply, state}
-
-        not quorum?(state) ->
-          maybe_send_reply({:error, :no_quorum}, from, state)
-          {:noreply, state}
-
-        # Client deduplication: check if we've seen this request before
-        client_id && request_id ->
-          case Map.fetch(state.client_table, client_id) do
-            :error ->
-              # First request from this client - process normally
-              process_new_client_request(state, operation, from, client_id, request_id)
-
-            {:ok, client_entry} when request_id > client_entry_request_id(client_entry) ->
-              # Newer request from same client - process and update cache
-              process_new_client_request(state, operation, from, client_id, request_id)
-
-            {:ok, {:cached, ^request_id, cached_result}} ->
-              maybe_send_reply(cached_result, from, state)
-              {:noreply, state}
-
-            {:ok, {:cached, cached_request_id, _cached_result}}
-            when request_id < cached_request_id ->
-              # Older request - drop without reply (client should have already received response)
-              {:noreply, state}
-
-            {:ok, {:processing, ^request_id, waiters}} ->
-              # Duplicate request while processing - add to waiter list
-              updated_entry = {:processing, request_id, [from | waiters]}
-              updated_table = Map.put(state.client_table, client_id, updated_entry)
-              {:noreply, %{state | client_table: updated_table}}
-
-            _ ->
-              # Different request_id while processing (shouldn't happen with proper client behavior)
-              # Drop the request
-              {:noreply, state}
-          end
-
-        :else ->
-          # No client deduplication info - process normally (backwards compatibility)
-          process_new_client_request(state, operation, from, client_id, request_id)
+  # §8.1: a restarted client fetches its latest request number. Any replica
+  # answers from its client table, in any status: the client takes the
+  # largest answer of f + 1 replicas.
+  defp get_request_number_impl(%GetRequestNumber{client_id: client_id}, state) do
+    request_number =
+      case Map.fetch(state.client_table, client_id) do
+        {:ok, {recorded, _}} -> recorded
+        :error -> 0
       end
-    end
+
+    answer = %RequestNumber{replica: state.node_id, request_number: request_number}
+    state.module.send_reply(client_id, answer, state.inner)
+    {:noreply, state}
   end
 
-  defp maybe_send_reply(what, from, state) do
-    if from, do: state.module.send_reply(from, what, state.inner)
+  # REPLY `v, s, x` to the client (§5.4), which the client id addresses.
+  defp send_reply(state, client_id, request_number, result) do
+    reply = %Reply{view: state.view_number, request_number: request_number, result: result}
+    state.module.send_reply(client_id, reply, state.inner)
   end
 
-  defp process_new_client_request(state, operation, from, client_id, request_id) do
-    # Emit telemetry event for client request start
+  # §5.2 step 2: the primary appends the request and sends PREPARE.
+  defp process_new_request(%Request{} = request, state) do
     Telemetry.execute(
       [:protocol, :client_request, :start],
       state,
       %{count: 1},
       %{
-        operation: inspect(operation),
-        client_id: client_id,
-        request_id: request_id
+        operation: inspect(request.operation),
+        client_id: request.client_id,
+        request_number: request.request_number
       }
     )
 
-    # Primary processes the operation (we are always primary in this function)
     new_state =
-      state
-      |> increment_op_number()
-      |> append_to_log(operation, from)
+      append_log_entry(state, %LogEntry{
+        view: state.view_number,
+        op_number: state.op_number + 1,
+        operation: request.operation,
+        client_id: request.client_id,
+        request_number: request.request_number
+      })
 
-    # Send prepare messages to all replicas
     prepare_msg = %Prepare{
       view: new_state.view_number,
       op_number: new_state.op_number,
-      operation: operation,
-      commit_number: new_state.commit_number,
-      from: from,
-      leader_id: new_state.node_id
+      operation: request.operation,
+      client_id: request.client_id,
+      request_number: request.request_number,
+      commit_number: new_state.commit_number
     }
 
-    # Emit telemetry for prepare broadcast
     Telemetry.execute(
       [:protocol, :prepare, :sent],
       new_state,
@@ -1104,147 +1075,82 @@ defmodule VsrServer do
 
     broadcast(new_state, prepare_msg)
 
-    # Store client info for deduplication if provided
-    updated_state =
-      if client_id && request_id do
-        # We'll cache the result when the operation commits
-        # Store with empty waiter list initially
-        %{
-          new_state
-          | client_table: Map.put(new_state.client_table, client_id, {:processing, request_id, []})
-        }
-      else
-        new_state
-      end
-
-    # Check for immediate commit (single node case)
-    final_state = maybe_commit_operation(updated_state, updated_state.op_number)
-    {:noreply, final_state}
+    # With f = 0 (a group of one) the operation is committed at once (§5.4).
+    {:noreply, commit_prepared(new_state)}
   end
 
+  # §5.1: PREPARE, PREPARE-OK and COMMIT are processed only in status normal
+  # and for the receiver's own view. A message of a later view means the
+  # receiver is behind (§7, case 2).
+  defp normal_message_view(view, state) do
+    cond do
+      state.status != :normal -> :drop
+      view < state.view_number -> :drop
+      view > state.view_number -> :later
+      true -> :current
+    end
+  end
+
+  # §5.3
   defp prepare_impl(%Prepare{} = prepare, state) do
-    # Emit telemetry for prepare received
     Telemetry.execute(
       [:protocol, :prepare, :received],
       state,
       %{count: 1},
       %{
         prepare_view: prepare.view,
-        prepare_op_number: prepare.op_number,
-        sender: prepare.leader_id
+        prepare_op_number: prepare.op_number
       }
     )
 
-    state = reset_primary_inactivity_timer(state)
-    log_length = get_log_length(state)
-
-    cond do
-      prepare.view < state.view_number ->
-        Logger.warning(
-          "Received prepare with old view #{prepare.view}, current view #{state.view_number}"
-        )
-
+    case normal_message_view(prepare.view, state) do
+      :drop ->
         {:noreply, state}
 
-      prepare.view > state.view_number ->
-        # Higher view received - adopt the new view and set status to normal
-        Logger.info("Adopting higher view #{prepare.view}, previous view #{state.view_number}")
+      :later ->
+        {:noreply,
+         start_state_transfer(state, prepare.view, primary_for_view(prepare.view, state))}
 
-        # Clear old ACK counts when adopting higher view
-        cleared_prepare_ok_count = clear_old_view_acks(state.prepare_ok_count, prepare.view)
-
-        updated_state = %{
-          state
-          | view_number: prepare.view,
-            status: :normal,
-            prepare_ok_count: cleared_prepare_ok_count,
-            view_change_votes: %{}
-        }
-
-        # Now process the prepare with the updated view
-        prepare_impl(prepare, updated_state)
-
-      prepare.op_number == log_length + 1 ->
-        # Sequential operation - append to log
-        entry = %LogEntry{
-          view: prepare.view,
-          op_number: prepare.op_number,
-          operation: prepare.operation,
-          sender_id: prepare.from
-        }
-
-        new_state =
-          state
-          |> append_log_entry(entry)
-          |> Map.replace(:op_number, prepare.op_number)
-
-        send_prepare_ok(new_state, prepare)
-        {:noreply, new_state}
-
-      prepare.op_number <= log_length ->
-        # Check if existing log entry matches to detect conflicts
-        case state.module.log_fetch(state.log, prepare.op_number) do
-          {:ok, %LogEntry{view: view, operation: operation}}
-          when view == prepare.view and operation == prepare.operation ->
-            # Exact match - idempotent ACK
-            send_prepare_ok(state, prepare)
-            {:noreply, state}
-
-          _ ->
-            # Conflict detected - but avoid excessive state transfers
-            # Only request state transfer if we're significantly behind
-            if prepare.view > state.view_number or prepare.op_number - log_length > 5 do
-              Logger.warning(
-                "Significant log conflict at op #{prepare.op_number}: requesting state transfer"
-              )
-
-              primary_node = prepare.leader_id || primary(state)
-
-              get_state_msg = %GetState{
-                # Use leader's view, not our stale view
-                view: prepare.view,
-                op_number: state.op_number,
-                sender: state.node_id
-              }
-
-              send_to(state, primary_node, get_state_msg)
-              {:noreply, state}
-            else
-              # Minor conflict - accept the leader's version and continue
-              Logger.debug(
-                "Minor log conflict at op #{prepare.op_number}: accepting leader's version"
-              )
-
-              entry = %LogEntry{
-                view: prepare.view,
-                op_number: prepare.op_number,
-                operation: prepare.operation,
-                sender_id: prepare.from
-              }
-
-              new_state =
-                state
-                |> replace_log_entry_at(entry, prepare.op_number)
-                |> Map.replace(:op_number, max(state.op_number, prepare.op_number))
-
-              send_prepare_ok(new_state, prepare)
-              {:noreply, new_state}
-            end
-        end
-
-      prepare.op_number > log_length + 1 ->
-        # Gap detected - ignore this prepare and let normal commit/catch-up handle it
-        # This prevents excessive state transfers during normal operation
-        Logger.debug(
-          "Gap detected: received op #{prepare.op_number}, expected #{log_length + 1}, ignoring"
-        )
-
-        {:noreply, state}
+      :current ->
+        {:noreply, state |> reset_primary_inactivity_timer() |> accept_prepare(prepare)}
     end
   end
 
+  defp accept_prepare(state, prepare) do
+    cond do
+      # Only backups accept PREPAREs.
+      primary?(state) ->
+        state
+
+      # A duplicate: the backup has this entry from this view already (step 2).
+      prepare.op_number <= state.op_number ->
+        state
+
+      # A gap: the backup never adds an entry out of order, and asks for the
+      # requests it is missing (step 1, §7 case 1).
+      prepare.op_number > state.op_number + 1 ->
+        request_missing_operations(state)
+
+      # Step 3, then step 4: the commit-number applies as in COMMIT (§5.5).
+      true ->
+        new_state =
+          state
+          |> append_log_entry(%LogEntry{
+            view: prepare.view,
+            op_number: prepare.op_number,
+            operation: prepare.operation,
+            client_id: prepare.client_id,
+            request_number: prepare.request_number
+          })
+          |> apply_commit_number(prepare.commit_number)
+
+        send_prepare_ok(new_state)
+        new_state
+    end
+  end
+
+  # §5.4
   defp prepare_ok_impl(%PrepareOk{} = prepare_ok, state) do
-    # Emit telemetry for prepare_ok received
     Telemetry.execute(
       [:protocol, :prepare_ok, :received],
       state,
@@ -1255,17 +1161,73 @@ defmodule VsrServer do
       }
     )
 
-    if primary?(state) and prepare_ok.view == state.view_number do
-      new_state = increment_ok_count(state, prepare_ok.op_number)
-      final_state = maybe_commit_operation(new_state, prepare_ok.op_number)
-      {:noreply, final_state}
-    else
-      {:noreply, state}
+    case normal_message_view(prepare_ok.view, state) do
+      :drop ->
+        {:noreply, state}
+
+      # The sender is in the later view, so it can answer GET-STATE.
+      :later ->
+        {:noreply, start_state_transfer(state, prepare_ok.view, prepare_ok.replica)}
+
+      :current ->
+        if primary?(state) and prepare_ok.replica != state.node_id do
+          # A PREPARE-OK for op n says the sender has prepared every op up to
+          # n, so only the largest op-number of each backup is kept.
+          acked = max(Map.get(state.prepare_oks, prepare_ok.replica, 0), prepare_ok.op_number)
+          prepare_oks = Map.put(state.prepare_oks, prepare_ok.replica, acked)
+          {:noreply, commit_prepared(%{state | prepare_oks: prepare_oks})}
+        else
+          {:noreply, state}
+        end
     end
   end
 
+  # §5.4: op n is committed once f different backups have prepared it, besides
+  # the primary. The primary then executes up to it, and sends COMMIT (§5.6).
+  defp commit_prepared(state) do
+    f = div(state.cluster_size - 1, 2)
+
+    # The largest op-number that f different backups have all prepared.
+    prepared_by_f =
+      if f == 0 do
+        state.op_number
+      else
+        case state.prepare_oks |> Map.values() |> Enum.sort(:desc) |> Enum.drop(f - 1) do
+          [op_number | _] -> min(op_number, state.op_number)
+          [] -> 0
+        end
+      end
+
+    if prepared_by_f > state.commit_number do
+      Telemetry.execute(
+        [:replication, :quorum_reached],
+        state,
+        %{count: 1, ack_count: f + 1, required: f + 1},
+        %{
+          extra_op_number: prepared_by_f
+        }
+      )
+
+      new_state = apply_committed_operations(state, prepared_by_f)
+
+      Telemetry.execute(
+        [:protocol, :commit, :sent],
+        new_state,
+        %{count: MapSet.size(new_state.replicas)},
+        %{
+          extra_commit_number: prepared_by_f
+        }
+      )
+
+      broadcast(new_state, %Commit{view: new_state.view_number, commit_number: prepared_by_f})
+      new_state
+    else
+      state
+    end
+  end
+
+  # §5.5
   defp commit_impl(%Commit{} = commit, state) do
-    # Emit telemetry for commit received
     Telemetry.execute(
       [:protocol, :commit, :received],
       state,
@@ -1273,18 +1235,82 @@ defmodule VsrServer do
       %{received_commit_number: commit.commit_number}
     )
 
-    state = reset_primary_inactivity_timer(state)
+    case normal_message_view(commit.view, state) do
+      :drop ->
+        {:noreply, state}
 
-    if commit.view == state.view_number and commit.commit_number > state.commit_number do
-      new_state = apply_committed_operations(state, commit.commit_number)
-      {:noreply, new_state}
-    else
-      {:noreply, state}
+      :later ->
+        {:noreply, start_state_transfer(state, commit.view, primary_for_view(commit.view, state))}
+
+      :current ->
+        # COMMIT is the primary's heartbeat (§5.6).
+        Telemetry.execute(
+          [:timer, :heartbeat_received],
+          state,
+          %{count: 1},
+          %{heartbeat_view: commit.view}
+        )
+
+        state = reset_primary_inactivity_timer(state)
+
+        if primary?(state),
+          do: {:noreply, state},
+          else: {:noreply, apply_commit_number(state, commit.commit_number)}
     end
   end
 
+  # §5.5: execute the operations up to k. A backup never advances its
+  # commit-number past an entry it does not have: it asks for the missing
+  # requests instead (§7, case 1).
+  defp apply_commit_number(state, commit_number) do
+    cond do
+      commit_number <= state.commit_number -> state
+      commit_number > state.op_number -> request_missing_operations(state)
+      true -> apply_committed_operations(state, commit_number)
+    end
+  end
+
+  # §7 case 1: the requests after op_number, from the primary.
+  defp request_missing_operations(state) do
+    send_get_state(state, state.op_number, primary(state))
+    state
+  end
+
+  # §5.1, §7 case 2 (correction): a replica that hears of a later view moves
+  # to it in status view-change, keeping its log until the NEW-STATE arrives,
+  # and asks for the requests after its commit_number.
+  defp start_state_transfer(state, view, target) do
+    Telemetry.execute(
+      [:state, :status_change],
+      state,
+      %{count: 1},
+      %{
+        old_status: state.status,
+        new_status: :view_change
+      }
+    )
+
+    new_state = enter_view(state, view)
+    send_get_state(new_state, new_state.commit_number, target)
+    new_state
+  end
+
+  # GET-STATE goes to one of the other replicas (§7).
+  defp send_get_state(%{node_id: node_id}, _op_number, node_id), do: :ok
+
+  defp send_get_state(state, op_number, target) do
+    Telemetry.execute([:state_transfer, :request_sent], state, %{count: 1}, %{to: target})
+
+    send_to(state, target, %GetState{
+      view: state.view_number,
+      op_number: op_number,
+      sender: state.node_id
+    })
+  end
+
+  # §7: only a normal replica in the requester's view answers, with its log
+  # after the requester's op-number.
   defp get_state_impl(%GetState{} = get_state, state) do
-    # Emit telemetry for state transfer request received
     Telemetry.execute(
       [:state_transfer, :request_received],
       state,
@@ -1292,46 +1318,34 @@ defmodule VsrServer do
       %{from: get_state.sender}
     )
 
-    # Optimize state transfer by only sending what the requester actually needs
-    # If they specify a starting op_number, send from there; otherwise send everything
-    log_entries =
-      case Map.get(get_state, :from_op_number) do
-        nil ->
-          # Legacy behavior - send everything (for compatibility)
-          get_all_log_entries(state)
+    if state.status == :normal and get_state.view == state.view_number and
+         get_state.sender != state.node_id and get_state.op_number <= state.op_number do
+      entries = log_get_from(state, get_state.op_number + 1)
 
-        from_op when is_integer(from_op) and from_op > 0 ->
-          # Send only entries from the requested point onwards
-          log_get_from(state, from_op)
+      Telemetry.execute(
+        [:state_transfer, :snapshot_sent],
+        state,
+        %{count: 1, entries_count: length(entries)},
+        %{to: get_state.sender}
+      )
 
-        _ ->
-          # Invalid from_op_number - send everything as fallback
-          get_all_log_entries(state)
-      end
+      send_to(state, get_state.sender, %NewState{
+        view: state.view_number,
+        log: entries,
+        op_number: state.op_number,
+        commit_number: state.commit_number,
+        leader_id: state.node_id
+      })
+    end
 
-    new_state_msg = %NewState{
-      view: state.view_number,
-      log: log_entries,
-      op_number: state.op_number,
-      commit_number: state.commit_number,
-      state_machine_state: get_inner_state(state),
-      leader_id: state.node_id
-    }
-
-    # Emit telemetry for snapshot sent
-    Telemetry.execute(
-      [:state_transfer, :snapshot_sent],
-      state,
-      %{count: 1, entries_count: length(log_entries)},
-      %{to: get_state.sender}
-    )
-
-    send_to(state, get_state.sender, new_state_msg)
     {:noreply, state}
   end
 
+  # §7: install a NEW-STATE for the current view. In case 1 the replica is
+  # normal and asked for the requests after its op-number; in case 2 it is
+  # waiting in view-change after a later view and asked for those after its
+  # commit-number.
   defp new_state_impl(%NewState{} = new_state, state) do
-    # Emit telemetry for snapshot received
     Telemetry.execute(
       [:state_transfer, :snapshot_received],
       state,
@@ -1339,248 +1353,178 @@ defmodule VsrServer do
       %{from: new_state.leader_id}
     )
 
-    # Only accept NewState from the legitimate leader for this view
-    expected_leader = primary_for_view(new_state.view, state)
+    after_op = new_state.op_number - length(new_state.log)
 
-    if new_state.view >= state.view_number and new_state.leader_id == expected_leader do
-      updated_state = %{
-        state
-        | view_number: new_state.view,
-          op_number: new_state.op_number,
-          commit_number: new_state.commit_number
-      }
+    cond do
+      new_state.view != state.view_number or after_op < 0 ->
+        {:noreply, state}
 
-      # Replace log with entries from new_state
-      final_state = replace_log(updated_state, new_state.log)
+      state.status == :normal and after_op == state.op_number ->
+        {:noreply, install_new_state(state, new_state, get_all_log_entries(state))}
 
-      # Update inner state
-      final_state = set_inner_state(final_state, new_state.state_machine_state)
+      state.status == :view_change and after_op == state.commit_number ->
+        prefix = Enum.take(get_all_log_entries(state), state.commit_number)
+        {:noreply, install_new_state(state, new_state, prefix)}
 
-      # Apply committed operations for consistency (usually no-op since state is already applied)
-      final_state = apply_committed_operations(final_state, final_state.commit_number)
-
-      # Clear per-view counters after state transfer
-      final_state = %{
-        final_state
-        | prepare_ok_count:
-            clear_old_view_acks(final_state.prepare_ok_count, final_state.view_number),
-          view_change_votes: %{}
-      }
-
-      {:noreply, final_state}
-    else
-      {:noreply, state}
+      true ->
+        {:noreply, state}
     end
   end
 
-  defp heartbeat_impl(heartbeat, state) do
-    # Emit telemetry for heartbeat received
-    Telemetry.execute(
-      [:timer, :heartbeat_received],
-      state,
-      %{count: 1},
+  # §7: the log becomes `prefix ++ l`, the replica is normal in its view, and
+  # it executes up to k. (correction) It then acknowledges its new op-number.
+  defp install_new_state(state, new_state, prefix) do
+    new_state =
       %{
-        heartbeat_view: heartbeat.view,
-        from: heartbeat.leader_id
+        state
+        | op_number: new_state.op_number,
+          status: :normal,
+          last_normal_view: state.view_number
       }
-    )
+      |> replace_log(prefix ++ new_state.log)
+      |> rebuild_client_table()
+      |> apply_commit_number(new_state.commit_number)
+      |> reset_primary_inactivity_timer()
 
-    # Only reset primary inactivity timer if heartbeat is from current view and correct leader
-    if heartbeat.view == state.view_number and heartbeat.leader_id == primary(state) do
-      new_state = reset_primary_inactivity_timer(state)
-      {:noreply, new_state}
-    else
-      Logger.debug(
-        "Ignoring heartbeat from view #{heartbeat.view} leader #{heartbeat.leader_id}, " <>
-          "current view #{state.view_number} leader #{primary(state)}"
-      )
-
-      {:noreply, state}
-    end
+    send_prepare_ok(new_state)
+    new_state
   end
 
-  # View change implementations
+  # §6.1, §6.2: a START-VIEW-CHANGE for a later view starts a view change; one
+  # for the current view, while in view-change, is counted.
   defp start_view_change_impl(%StartViewChange{} = start_view_change, state) do
     cond do
       start_view_change.view > state.view_number ->
-      # If this node was primary, emit leadership span stop event
-      if primary?(state) and state.leadership_span_context do
-        Telemetry.execute(
-          [:leadership, :stop],
-          state,
-          %{
-            monotonic_time: System.monotonic_time(),
-            duration: 0
-          },
-          %{
-            telemetry_span_context: state.leadership_span_context
-          }
-        )
-      end
-
-      # Emit telemetry for view change start
-      Telemetry.execute(
-        [:view_change, :start],
-        state,
-        %{count: 1},
-        %{
-          old_view: state.view_number,
-          new_view: start_view_change.view,
-          old_status: state.status
-        }
-      )
-
-      # Transition to view change status and clear old ACK counts
-      cleared_prepare_ok_count =
-        clear_old_view_acks(state.prepare_ok_count, start_view_change.view)
-
-      new_state = %{
-        state
-        | status: :view_change,
-          view_number: start_view_change.view,
-          last_normal_view: state.view_number,
-          prepare_ok_count: cleared_prepare_ok_count,
-          leadership_span_context: nil
-      }
-
-      # Emit telemetry for status change
-      Telemetry.execute(
-        [:state, :status_change],
-        state,
-        %{count: 1},
-        %{
-          old_status: state.status,
-          new_status: :view_change
-        }
-      )
-
-      # Broadcast our own StartViewChange to all replicas (including back to sender)
-      our_start_view_change = %StartViewChange{
-        view: start_view_change.view,
-        replica: state.node_id
-      }
-
-      broadcast(new_state, our_start_view_change)
-
-      # Count the original StartViewChange vote
-      existing_votes = Map.get(new_state.view_change_votes, start_view_change.view, [])
-
-      updated_votes =
-        if start_view_change.replica in existing_votes do
-          existing_votes
-        else
-          [start_view_change.replica | existing_votes]
-        end
-
-      votes = Map.put(new_state.view_change_votes, start_view_change.view, updated_votes)
-      new_state = %{new_state | view_change_votes: votes}
-
-      vote_count = length(updated_votes)
-
-      # Emit telemetry for vote received
-      Telemetry.execute(
-        [:view_change, :vote_received],
-        state,
-        %{vote_count: vote_count, required: div(state.cluster_size, 2) + 1},
-        %{
-          from: start_view_change.replica
-        }
-      )
-
-      # Check if we have enough votes to send DoViewChange
-      if vote_count > div(state.cluster_size, 2) and
-           length(existing_votes) <= div(state.cluster_size, 2) do
-        # Just reached quorum, send DO-VIEW-CHANGE to new primary
-        new_primary = primary_for_view(start_view_change.view, state)
-
-        do_view_change_msg = %DoViewChange{
-          view: start_view_change.view,
-          log: get_all_log_entries(state),
-          last_normal_view: state.last_normal_view,
-          op_number: state.op_number,
-          commit_number: state.commit_number,
-          from: state.node_id
-        }
-
-        # Emit telemetry for do_view_change sent
-        Telemetry.execute(
-          [:view_change, :do_view_change, :sent],
-          state,
-          %{count: 1},
-          %{
-            to: new_primary
-          }
-        )
-
-        send_to(state, new_primary, do_view_change_msg)
-      end
-
-      {:noreply, new_state}
-
-      start_view_change.view == state.view_number and state.status == :view_change ->
-        # Already in view_change for this view, just count the vote
-        existing_votes = Map.get(state.view_change_votes, start_view_change.view, [])
-
-        updated_votes =
-          if start_view_change.replica in existing_votes do
-            existing_votes
-          else
-            [start_view_change.replica | existing_votes]
-          end
-
-        votes = Map.put(state.view_change_votes, start_view_change.view, updated_votes)
-        new_state = %{state | view_change_votes: votes}
-
-        vote_count = length(updated_votes)
-
-        # Emit telemetry for vote received
-        Telemetry.execute(
-          [:view_change, :vote_received],
-          state,
-          %{vote_count: vote_count, required: div(state.cluster_size, 2) + 1},
-          %{
-            from: start_view_change.replica
-          }
-        )
-
-        # Check if we just reached quorum
-        if vote_count > div(state.cluster_size, 2) and
-             length(existing_votes) <= div(state.cluster_size, 2) do
-          # Just reached quorum, send DO-VIEW-CHANGE to new primary
-          new_primary = primary_for_view(start_view_change.view, state)
-
-          do_view_change_msg = %DoViewChange{
-            view: start_view_change.view,
-            log: get_all_log_entries(state),
-            last_normal_view: state.last_normal_view,
-            op_number: state.op_number,
-            commit_number: state.commit_number,
-            from: state.node_id
-          }
-
-          # Emit telemetry for do_view_change sent
-          Telemetry.execute(
-            [:view_change, :do_view_change, :sent],
-            state,
-            %{count: 1},
-            %{
-              to: new_primary
-            }
-          )
-
-          send_to(state, new_primary, do_view_change_msg)
-        end
+        new_state =
+          state
+          |> start_view_change(start_view_change.view)
+          |> count_start_view_change(start_view_change.replica)
 
         {:noreply, new_state}
+
+      start_view_change.view == state.view_number and state.status == :view_change ->
+        {:noreply, count_start_view_change(state, start_view_change.replica)}
 
       :else ->
         {:noreply, state}
     end
   end
 
+  # §6.1: move to view `view` in status view-change and send START-VIEW-CHANGE
+  # to the other replicas.
+  defp start_view_change(state, view) do
+    Telemetry.execute(
+      [:view_change, :start],
+      state,
+      %{count: 1},
+      %{
+        old_view: state.view_number,
+        new_view: view,
+        old_status: state.status
+      }
+    )
 
+    Telemetry.execute(
+      [:state, :status_change],
+      state,
+      %{count: 1},
+      %{
+        old_status: state.status,
+        new_status: :view_change
+      }
+    )
+
+    new_state = enter_view(state, view)
+    broadcast(new_state, %StartViewChange{view: view, replica: new_state.node_id})
+    maybe_send_do_view_change(new_state)
+  end
+
+  # Moves to a later view in status view-change (§6.1, §7 case 2), with the
+  # bookkeeping of the new view empty. `last_normal_view` is the view just
+  # left only if the replica was normal in it.
+  defp enter_view(state, view) do
+    if primary?(state) and state.leadership_span_context do
+      Telemetry.execute(
+        [:leadership, :stop],
+        state,
+        %{monotonic_time: System.monotonic_time(), duration: 0},
+        %{telemetry_span_context: state.leadership_span_context}
+      )
+    end
+
+    last_normal_view =
+      if state.status == :normal, do: state.view_number, else: state.last_normal_view
+
+    reset_primary_inactivity_timer(%{
+      state
+      | view_number: view,
+        status: :view_change,
+        last_normal_view: last_normal_view,
+        prepare_oks: %{},
+        start_view_changes: [],
+        do_view_changes: %{},
+        do_view_change_sent: false,
+        leadership_span_context: nil
+    })
+  end
+
+  # §6.2: START-VIEW-CHANGEs for the current view, from replicas other than
+  # this one, each counted once.
+  defp count_start_view_change(state, replica) do
+    start_view_changes =
+      if replica == state.node_id or replica in state.start_view_changes,
+        do: state.start_view_changes,
+        else: [replica | state.start_view_changes]
+
+    Telemetry.execute(
+      [:view_change, :vote_received],
+      state,
+      %{vote_count: length(start_view_changes), required: div(state.cluster_size - 1, 2)},
+      %{
+        from: replica
+      }
+    )
+
+    maybe_send_do_view_change(%{state | start_view_changes: start_view_changes})
+  end
+
+  # §6.2: once START-VIEW-CHANGEs for the current view have come from f other
+  # replicas, send DO-VIEW-CHANGE to the primary of the view, once per view.
+  defp maybe_send_do_view_change(state) do
+    if length(state.start_view_changes) >= div(state.cluster_size - 1, 2) and
+         not state.do_view_change_sent do
+      new_primary = primary_for_view(state.view_number, state)
+
+      do_view_change_msg = %DoViewChange{
+        view: state.view_number,
+        log: get_all_log_entries(state),
+        last_normal_view: state.last_normal_view,
+        op_number: state.op_number,
+        commit_number: state.commit_number,
+        from: state.node_id
+      }
+
+      Telemetry.execute(
+        [:view_change, :do_view_change, :sent],
+        state,
+        %{count: 1},
+        %{
+          to: new_primary
+        }
+      )
+
+      # Durable before it is sent (§8): a restarted replica must not send a
+      # second DO-VIEW-CHANGE for the view.
+      new_state = %{state | do_view_change_sent: true}
+      send_to(new_state, new_primary, do_view_change_msg)
+      new_state
+    else
+      state
+    end
+  end
+
+  # §6.3, and §6.1 for a DO-VIEW-CHANGE of a later view.
   defp do_view_change_impl(%DoViewChange{} = do_view_change, state) do
-    # Emit telemetry for do_view_change received
     Telemetry.execute(
       [:view_change, :do_view_change, :received],
       state,
@@ -1590,109 +1534,77 @@ defmodule VsrServer do
       }
     )
 
-    # Check if this node is the primary for the view in the DoViewChange message
-    is_primary_for_view = state.node_id == primary_for_view(do_view_change.view, state)
+    state =
+      if do_view_change.view > state.view_number,
+        do: start_view_change(state, do_view_change.view),
+        else: state
 
-    if is_primary_for_view and do_view_change.view == state.view_number and
-         state.status == :view_change do
-      # Collect DO-VIEW-CHANGE messages - we need majority before proceeding
-      do_view_change_key = "do_view_change_#{do_view_change.view}"
-      existing_messages = Map.get(state.view_change_votes, do_view_change_key, [])
-
-      # Add this message if not already received from this replica
-      # Store the complete message, not just the sender ID
-      updated_messages =
-        if Enum.any?(existing_messages, fn msg -> msg.from == do_view_change.from end) do
-          existing_messages
-        else
-          [do_view_change | existing_messages]
-        end
-
-      new_votes = Map.put(state.view_change_votes, do_view_change_key, updated_messages)
-      new_state = %{state | view_change_votes: new_votes}
-
-      # Check if we have majority of DO-VIEW-CHANGE messages
-      # Use cluster_size for quorum calculation, not connected replicas
-      cluster_size = state.cluster_size
-
-      # Include self in quorum calculation: 1 (self) + received messages > N/2
-      if 1 + length(updated_messages) > div(cluster_size, 2) do
-        # VSR log selection: find the message with highest (last_normal_view, op_number)
-        # Include primary's own state as a candidate
-        primary_candidate = %{
-          last_normal_view: state.last_normal_view,
-          op_number: state.op_number,
-          commit_number: state.commit_number,
-          log: get_all_log_entries(state)
-        }
-
-        # Find the best candidate from all DO-VIEW-CHANGE messages
-        best_candidate =
-          updated_messages
-          |> Enum.map(fn msg ->
-            %{
-              last_normal_view: msg.last_normal_view,
-              op_number: msg.op_number,
-              commit_number: msg.commit_number,
-              log: msg.log
-            }
-          end)
-          |> then(fn candidates -> [primary_candidate | candidates] end)
-          |> Enum.max_by(fn candidate ->
-            {candidate.last_normal_view, candidate.op_number}
-          end)
-
-        # Use the maximum commit_number across all candidates
-        max_commit_number =
-          updated_messages
-          |> Enum.map(& &1.commit_number)
-          |> then(fn commits -> [state.commit_number | commits] end)
-          |> Enum.max()
-
-        # Clear old ACK counts for the new view
-        cleared_prepare_ok_count =
-          clear_old_view_acks(new_state.prepare_ok_count, state.view_number)
-
-        merged_state = %{
-          new_state
-          | op_number: best_candidate.op_number,
-            commit_number: max_commit_number,
-            # Primary transitions to normal
-            status: :normal,
-            prepare_ok_count: cleared_prepare_ok_count
-        }
-
-        # Replace log with merged entries
-        updated_state = replace_log(merged_state, best_candidate.log)
-
-        # Apply any newly committed operations after view change
-        final_state = apply_committed_operations(updated_state, updated_state.commit_number)
-
-        # Send START-VIEW to all replicas
-        start_view_msg = %StartView{
-          view: state.view_number,
-          log: get_all_log_entries(final_state),
-          op_number: final_state.op_number,
-          commit_number: final_state.commit_number
-        }
-
-        broadcast(final_state, start_view_msg)
-
-        # Start heartbeat timer since this node is now the primary
-        timer_updated_state = start_heartbeat_timer(final_state)
-
-        {:noreply, timer_updated_state}
-      else
-        {:noreply, new_state}
-      end
+    if do_view_change.view == state.view_number and state.status == :view_change and
+         primary?(state) do
+      # At most one DO-VIEW-CHANGE per sender.
+      do_view_changes = Map.put_new(state.do_view_changes, do_view_change.from, do_view_change)
+      {:noreply, maybe_start_view(%{state | do_view_changes: do_view_changes})}
     else
       {:noreply, state}
     end
   end
 
+  # §6.3: with DO-VIEW-CHANGEs from f + 1 different replicas, its own among
+  # them, the new primary takes the log with the largest last_normal_view,
+  # then the largest op-number, executes up to the largest commit-number, and
+  # sends START-VIEW.
+  defp maybe_start_view(state) do
+    messages = Map.values(state.do_view_changes)
+
+    if length(messages) > div(state.cluster_size - 1, 2) and
+         Map.has_key?(state.do_view_changes, state.node_id) do
+      best = Enum.max_by(messages, &{&1.last_normal_view, length(&1.log)})
+      commit_number = messages |> Enum.map(& &1.commit_number) |> Enum.max()
+
+      new_state =
+        %{
+          state
+          | op_number: length(best.log),
+            status: :normal,
+            last_normal_view: state.view_number,
+            do_view_changes: %{},
+            start_view_changes: []
+        }
+        |> replace_log(best.log)
+        |> rebuild_client_table()
+        |> apply_committed_operations(commit_number)
+
+      Telemetry.execute(
+        [:state, :status_change],
+        state,
+        %{count: 1},
+        %{
+          old_status: state.status,
+          new_status: :normal
+        }
+      )
+
+      broadcast(new_state, %StartView{
+        view: new_state.view_number,
+        log: get_all_log_entries(new_state),
+        op_number: new_state.op_number,
+        commit_number: new_state.commit_number
+      })
+
+      new_state
+      |> reset_primary_inactivity_timer()
+      |> start_heartbeat_timer()
+    else
+      state
+    end
+  end
+
+  # §6.4: accepted only from another replica, for a later view, or for the
+  # current one while still in view-change.
   defp start_view_impl(%StartView{} = start_view, state) do
-    if start_view.view >= state.view_number do
-      # Emit telemetry for view change complete
+    if primary_for_view(start_view.view, state) != state.node_id and
+         (start_view.view > state.view_number or
+            (start_view.view == state.view_number and state.status == :view_change)) do
       Telemetry.execute(
         [:view_change, :complete],
         state,
@@ -1704,20 +1616,6 @@ defmodule VsrServer do
         }
       )
 
-      # Update state with new view information and clear old ACK counts
-      cleared_prepare_ok_count = clear_old_view_acks(state.prepare_ok_count, start_view.view)
-
-      new_state = %{
-        state
-        | view_number: start_view.view,
-          status: :normal,
-          op_number: start_view.op_number,
-          commit_number: start_view.commit_number,
-          view_change_votes: %{},
-          prepare_ok_count: cleared_prepare_ok_count
-      }
-
-      # Emit telemetry for view number change
       Telemetry.execute(
         [:state, :view_change],
         state,
@@ -1728,7 +1626,6 @@ defmodule VsrServer do
         }
       )
 
-      # Emit telemetry for status change
       Telemetry.execute(
         [:state, :status_change],
         state,
@@ -1739,73 +1636,51 @@ defmodule VsrServer do
         }
       )
 
-      # Replace log with start_view log
-      updated_state = replace_log(new_state, start_view.log)
+      # commit_number is left for apply_committed_operations to advance: it
+      # never moves backwards (M2).
+      final_state =
+        %{
+          state
+          | view_number: start_view.view,
+            status: :normal,
+            last_normal_view: start_view.view,
+            op_number: length(start_view.log),
+            prepare_oks: %{},
+            start_view_changes: [],
+            do_view_changes: %{},
+            leadership_span_context: nil
+        }
+        |> replace_log(start_view.log)
+        |> rebuild_client_table()
+        |> apply_committed_operations(start_view.commit_number)
+        |> reset_primary_inactivity_timer()
 
-      # Apply any newly committed operations after view change
-      final_state = apply_committed_operations(updated_state, start_view.commit_number)
+      # Acknowledge the uncommitted suffix: one PREPARE-OK for the op-number
+      # covers every earlier operation (§5.4).
+      if final_state.commit_number < final_state.op_number, do: send_prepare_ok(final_state)
 
-      # ViewChangeOk message removed - not part of standard VSR protocol
-
-      # Reset primary inactivity timer since this node is now a follower
-      timer_updated_state = reset_primary_inactivity_timer(final_state)
-
-      {:noreply, timer_updated_state}
+      {:noreply, final_state}
     else
       {:noreply, state}
     end
   end
 
-  defp start_manual_view_change(state) do
-    # Increment view and transition to view change status
-    new_view = state.view_number + 1
+  # §6.1: the primary-inactivity timer expired.
+  defp start_timeout_view_change(state) do
+    Telemetry.execute(
+      [:timer, :primary_timeout],
+      state,
+      %{count: 1},
+      %{}
+    )
 
-    # Update state immediately to new view
-    new_state = %{
-      state
-      | view_number: new_view,
-        status: :view_change,
-        last_normal_view: state.view_number
-    }
-
-    # Create and broadcast START-VIEW-CHANGE message
-    start_view_change_msg = %StartViewChange{
-      view: new_view,
-      replica: state.node_id
-    }
-
-    # Send to all replicas
-    broadcast(new_state, start_view_change_msg)
-
-    # Also send to self to process it
-    send(self(), {:"$vsr", start_view_change_msg})
-
-    {:noreply, new_state}
+    {:noreply, start_view_change(state, state.view_number + 1)}
   end
 
-  defp primary_for_view(view_number, state) do
-    all_replicas = [state.node_id | MapSet.to_list(state.replicas)]
-    # The configuration is sorted in Erlang term order, which every node computes
-    # identically (SPECIFICATION.md §2).
-    sorted_replicas = Enum.sort(all_replicas)
-    replica_count = length(sorted_replicas)
-
-    if replica_count > 0 do
-      # configuration[v mod n]
-      sorted_replicas |> Enum.drop(rem(view_number, replica_count)) |> hd()
-    else
-      state.node_id
-    end
-  end
+  defp primary_for_view(view_number, state),
+    do: Configuration.primary([state.node_id | MapSet.to_list(state.replicas)], view_number)
 
   # Helper functions
-
-  defp clear_old_view_acks(prepare_ok_count, current_view) do
-    # Remove ACK counts from views older than current_view
-    prepare_ok_count
-    |> Enum.reject(fn {{view, _op_num}, _count} -> view < current_view end)
-    |> Map.new()
-  end
 
   defp primary?(state) do
     state.node_id == primary(state)
@@ -1819,82 +1694,13 @@ defmodule VsrServer do
     primary_for_view(state.view_number, state)
   end
 
-  defp quorum?(state) do
-    # Count currently connected replicas (including self)
-    # +1 for self
-    connected_count = MapSet.size(state.replicas) + 1
-    # Check if connected nodes form a majority of the total cluster
-    connected_count > div(state.cluster_size, 2)
-  end
+  # A normal primary sends heartbeats and does not time out on itself; every
+  # other replica runs the primary-inactivity timer (§5.6, §6.1, §6.6).
+  defp normal_primary?(state), do: state.status == :normal and primary?(state)
 
-  defp increment_op_number(state) do
-    %{state | op_number: state.op_number + 1}
-  end
-
-  defp increment_ok_count(state, op_number) do
-    # Key by {view, op_number} to prevent cross-view contamination
-    key = {state.view_number, op_number}
-    count = Map.get(state.prepare_ok_count, key, 0) + 1
-    %{state | prepare_ok_count: Map.put(state.prepare_ok_count, key, count)}
-  end
-
-  defp maybe_commit_operation(state, op_number) do
-    # Use {view, op_number} key for ACK counting
-    key = {state.view_number, op_number}
-    current_count = Map.get(state.prepare_ok_count, key, 0)
-
-    # Note: removed quorum?(state) check - it was always true
-    # Use cluster_size for consistent quorum calculation
-    if current_count > div(state.cluster_size, 2) do
-      # Emit telemetry for quorum reached
-      Telemetry.execute(
-        [:replication, :quorum_reached],
-        state,
-        %{count: 1, ack_count: current_count, required: div(state.cluster_size, 2) + 1},
-        %{
-          extra_op_number: op_number
-        }
-      )
-
-      # Commit advancement: Safe to advance commit_number directly to op_number
-      # since VSR's "append only at log_length + 1" rule ensures same majority
-      # has accepted all operations ≤ op_number due to sequential ordering
-      new_commit_number = max(state.commit_number, op_number)
-
-      # Apply operations and send replies
-      new_state = apply_committed_operations(state, new_commit_number)
-
-      # Send commit messages
-      commit_msg = %Commit{
-        view: state.view_number,
-        commit_number: new_commit_number
-      }
-
-      # Emit telemetry for commit sent
-      Telemetry.execute(
-        [:protocol, :commit, :sent],
-        state,
-        %{count: MapSet.size(state.replicas)},
-        %{
-          extra_commit_number: new_commit_number
-        }
-      )
-
-      broadcast(new_state, commit_msg)
-
-      # Clean up prepare_ok_count - remove committed operations
-      cleaned_count =
-        state.prepare_ok_count
-        |> Enum.reject(fn {{_view, op_num}, _} -> op_num <= new_commit_number end)
-        |> Map.new()
-
-      %{new_state | prepare_ok_count: cleaned_count}
-    else
-      state
-    end
-  end
-
-  defp apply_committed_operations(state, new_commit_number) do
+  # Executes the operations up to `new_commit_number` (§5.4, §5.5), recording
+  # each result in the client table. Only the primary replies to clients.
+  defp apply_committed_operations(state, new_commit_number, reply? \\ true) do
     if new_commit_number > state.commit_number do
       old_commit_number = state.commit_number
       log_entries = get_log_entries_range(state, state.commit_number + 1, new_commit_number)
@@ -1910,10 +1716,9 @@ defmodule VsrServer do
               fn -> state.module.handle_commit(entry.operation, inner_acc) end
             )
 
-          {new_inner, [{entry.op_number, result, entry.sender_id} | results_acc]}
+          {new_inner, [{result, entry} | results_acc]}
         end)
 
-      # Emit telemetry for commit number advancement
       Telemetry.execute(
         [:state, :commit_advance],
         state,
@@ -1924,82 +1729,87 @@ defmodule VsrServer do
         }
       )
 
-      # Send client replies and update client_table with results for deduplication
-      updated_client_table =
-        if primary?(state) do
-          Enum.reduce(operation_results, state.client_table, fn {_op_num, result, sender_id},
-                                                                client_table_acc ->
-            # Extract client_id and request_id from sender_id if it's a map with deduplication info
-            case sender_id do
-              %{client_id: client_id, request_id: request_id}
-              when not is_nil(client_id) and not is_nil(request_id) ->
-                # Look up the current entry to check for waiters before caching
-                case Map.get(client_table_acc, client_id) do
-                  {:processing, ^request_id, waiters} ->
-                    # Reply to all waiters before caching
-                    Enum.each(waiters, fn waiter ->
-                      state.module.send_reply(waiter, result, state.inner)
-                    end)
+      replying? = reply? and primary?(state)
 
-                    # Also reply to the original sender
-                    state.module.send_reply(sender_id, result, state.inner)
+      # A REPLY is a message too: the new commit-number is durable first (§8).
+      if replying?, do: persist_durable_state(%{state | commit_number: new_commit_number})
 
-                    # Cache the result (without waiters)
-                    Map.put(client_table_acc, client_id, {:cached, request_id, result})
-
-                  _ ->
-                    # No processing entry found (shouldn't happen, but handle gracefully)
-                    # Reply to the original sender
-                    state.module.send_reply(sender_id, result, state.inner)
-                    Map.put(client_table_acc, client_id, {:cached, request_id, result})
-                end
-
-              _ ->
-                # Not a deduplicated request, just send reply if there's a sender
-                if sender_id do
-                  state.module.send_reply(sender_id, result, state.inner)
-                end
-
-                client_table_acc
-            end
-          end)
-        else
-          state.client_table
-        end
+      client_table =
+        operation_results
+        |> Enum.reverse()
+        |> Enum.reduce(state.client_table, fn {result, entry}, table ->
+          if replying?, do: send_reply(state, entry.client_id, entry.request_number, result)
+          record_result(table, entry, result)
+        end)
 
       %{
         state
         | commit_number: new_commit_number,
           inner: new_inner,
-          client_table: updated_client_table
+          client_table: client_table
       }
     else
       state
     end
   end
 
-  defp send_prepare_ok(state, prepare) do
-    # Reply to the leader_id from the Prepare message, not computed primary
-    leader_node = prepare.leader_id || primary(state)
+  # §5.4 step 3, §5.5 step 3: the result of an executed request goes into the
+  # client table, unless the client has a later request recorded.
+  defp record_result(table, entry, result) do
+    case Map.get(table, entry.client_id) do
+      {recorded, _} when recorded > entry.request_number -> table
+      _ -> Map.put(table, entry.client_id, {entry.request_number, {:executed, result}})
+    end
+  end
 
-    prepare_ok = %PrepareOk{
-      view: prepare.view,
-      op_number: prepare.op_number,
-      replica: state.node_id
-    }
+  # §5.2, §5.3: a request appended to the log is the latest of its client.
+  defp record_request(table, entry) do
+    case Map.get(table, entry.client_id) do
+      {recorded, _} when recorded >= entry.request_number -> table
+      _ -> Map.put(table, entry.client_id, {entry.request_number, :pending})
+    end
+  end
 
-    # Emit telemetry for prepare_ok sent
+  # §6.5: after a new log is installed, the client table keeps the results of
+  # executed requests, which every later log holds too, and records each
+  # request after the commit-number as not yet executed.
+  defp rebuild_client_table(state) do
+    executed =
+      state.client_table
+      |> Enum.filter(fn {_client_id, {_request_number, result}} -> result != :pending end)
+      |> Map.new()
+
+    client_table =
+      state
+      |> get_all_log_entries()
+      |> Enum.drop(state.commit_number)
+      |> Enum.reduce(executed, &record_request(&2, &1))
+
+    %{state | client_table: client_table}
+  end
+
+  # §5.3 step 3, §6.4: PREPARE-OK for the replica's op-number, to the primary.
+  # A primary has nothing to acknowledge to itself.
+  defp send_prepare_ok(state) do
+    if not primary?(state), do: send_prepare_ok_to(state, primary(state))
+  end
+
+  defp send_prepare_ok_to(state, primary_node) do
     Telemetry.execute(
       [:protocol, :prepare_ok, :sent],
       state,
       %{count: 1},
       %{
-        extra_op_number: prepare.op_number,
-        to: leader_node
+        extra_op_number: state.op_number,
+        to: primary_node
       }
     )
 
-    send_to(state, leader_node, prepare_ok)
+    send_to(state, primary_node, %PrepareOk{
+      view: state.view_number,
+      op_number: state.op_number,
+      replica: state.node_id
+    })
   end
 
   defp broadcast(%{status: :uninitialized}, _message) do
@@ -2007,44 +1817,49 @@ defmodule VsrServer do
   end
 
   defp broadcast(state, message) do
+    persist_durable_state(state)
+
     Enum.each(MapSet.to_list(state.replicas), fn replica ->
-      send_to(state, replica, message)
+      send_vsr(state, replica, message)
     end)
   end
 
   defp send_to(state, node_id, message) do
+    persist_durable_state(state)
+    send_vsr(state, node_id, message)
+  end
+
+  defp send_vsr(state, node_id, message) do
     state.module.send_vsr(node_id, message, state.inner)
   end
 
-  # Log operations
-  defp append_to_log(state, operation, from) do
-    entry = %LogEntry{
-      view: state.view_number,
-      op_number: state.op_number,
-      operation: operation,
-      sender_id: from
-    }
-
-    append_log_entry(state, entry)
+  # SPECIFICATION.md §8 (correction): the state is durable before any message leaves.
+  defp persist_durable_state(state) do
+    state.module.persist_state(Map.take(state, @durable_fields), state.inner)
   end
 
+  # Log operations
+
+  # Appends the next entry: op_number := n, and the request is the latest of
+  # its client (§5.2, §5.3).
   defp append_log_entry(state, entry) do
     new_log = log_append(state, entry)
 
-    # Emit telemetry for log append
     Telemetry.execute(
       [:replication, :log_append],
       state,
-      %{count: 1, log_length: get_log_length(%{state | log: new_log})},
+      %{count: 1, log_length: entry.op_number},
       %{
         extra_op_number: entry.op_number
       }
     )
 
-    # Initialize ACK count for this {view, op_number}
-    key = {state.view_number, entry.op_number}
-    new_prepare_ok_count = Map.put(state.prepare_ok_count, key, 1)
-    %{state | log: new_log, prepare_ok_count: new_prepare_ok_count}
+    %{
+      state
+      | log: new_log,
+        op_number: entry.op_number,
+        client_table: record_request(state.client_table, entry)
+    }
   end
 
   defp get_log_length(state) do
@@ -2068,45 +1883,10 @@ defmodule VsrServer do
     %{state | log: new_log}
   end
 
-  defp replace_log_entry_at(state, entry, op_number) do
-    # Replace the entry at a specific position
-    current_entries = get_all_log_entries(state)
-
-    updated_entries =
-      current_entries
-      |> Enum.map(fn existing_entry ->
-        if existing_entry.op_number == op_number do
-          entry
-        else
-          existing_entry
-        end
-      end)
-
-    replace_log(state, updated_entries)
-  end
-
-  # Inner state management
-  defp get_inner_state(state) do
-    if function_exported?(state.module, :get_state, 1) do
-      state.module.get_state(state.inner)
-    else
-      state.inner
-    end
-  end
-
-  defp set_inner_state(state, new_inner_state) do
-    if function_exported?(state.module, :set_state, 2) do
-      new_inner = state.module.set_state(state.inner, new_inner_state)
-      %{state | inner: new_inner}
-    else
-      %{state | inner: new_inner_state}
-    end
-  end
-
   # Timer management
   defp start_timers(state) do
     {heartbeat_ref, span_context} =
-      if primary?(state) do
+      if normal_primary?(state) do
         # Emit leadership span start event
         span_ctx = make_ref()
 
@@ -2129,7 +1909,7 @@ defmodule VsrServer do
       end
 
     inactivity_ref =
-      if not primary?(state) do
+      if not normal_primary?(state) do
         schedule_timer(:"$vsr_primary_inactivity_timeout", state.primary_inactivity_timeout)
       else
         nil
@@ -2149,7 +1929,7 @@ defmodule VsrServer do
     end
 
     new_ref =
-      if not primary?(state) do
+      if not normal_primary?(state) do
         schedule_timer(:"$vsr_primary_inactivity_timeout", state.primary_inactivity_timeout)
       else
         nil
@@ -2164,7 +1944,7 @@ defmodule VsrServer do
     end
 
     {new_ref, span_context} =
-      if primary?(state) do
+      if normal_primary?(state) do
         # Emit leadership span start event
         span_ctx = make_ref()
 
@@ -2219,6 +1999,7 @@ defmodule VsrServer do
     |> state.module.handle_call(from, state.inner)
     |> wrap_reply(state)
     |> wrap_noreply(state)
+    |> persist_changes(state)
   end
 
   @impl true
@@ -2238,28 +2019,14 @@ defmodule VsrServer do
     do: raise("vsr message received while uninitialized")
 
   def handle_info({:"$vsr", vsr_message}, state) do
-    case vsr_message do
-      %ClientRequest{} -> client_request_impl(vsr_message, state)
-      %Prepare{} -> prepare_impl(vsr_message, state)
-      %PrepareOk{} -> prepare_ok_impl(vsr_message, state)
-      %Commit{} -> commit_impl(vsr_message, state)
-      %StartViewChange{} -> start_view_change_impl(vsr_message, state)
-      %DoViewChange{} -> do_view_change_impl(vsr_message, state)
-      %StartView{} -> start_view_impl(vsr_message, state)
-      %GetState{} -> get_state_impl(vsr_message, state)
-      %NewState{} -> new_state_impl(vsr_message, state)
-      %Heartbeat{} -> heartbeat_impl(vsr_message, state)
-    end
+    vsr_message
+    |> route_vsr_message(state)
+    |> persist_changes(state)
   end
 
+  # §5.6: an idle primary sends COMMIT, which is also the heartbeat.
   def handle_info(:"$vsr_heartbeat_tick", state) do
-    if primary?(state) do
-      heartbeat_msg = %Heartbeat{
-        view: state.view_number,
-        leader_id: state.node_id
-      }
-
-      # Emit telemetry for heartbeat sent
+    if normal_primary?(state) do
       Telemetry.execute(
         [:timer, :heartbeat_sent],
         state,
@@ -2267,28 +2034,19 @@ defmodule VsrServer do
         %{}
       )
 
-      broadcast(state, heartbeat_msg)
-      new_state = start_heartbeat_timer(state)
-      {:noreply, new_state}
+      broadcast(state, %Commit{view: state.view_number, commit_number: state.commit_number})
+      {:noreply, start_heartbeat_timer(state)}
     else
       {:noreply, state}
     end
   end
 
+  # §6.1, §6.6: a replica times out unless it is the normal primary; a view
+  # change that stalls times out too, and moves on to the next view.
   def handle_info(:"$vsr_primary_inactivity_timeout", state) do
-    if not primary?(state) and state.status == :normal do
-      # Emit telemetry for primary timeout
-      Telemetry.execute(
-        [:timer, :primary_timeout],
-        state,
-        %{count: 1},
-        %{}
-      )
-
-      start_manual_view_change(state)
-    else
-      {:noreply, state}
-    end
+    if normal_primary?(state),
+      do: {:noreply, state},
+      else: state |> start_timeout_view_change() |> persist_changes(state)
   end
 
   def handle_info(other, state) do
@@ -2321,13 +2079,6 @@ defmodule VsrServer do
 
   defp wrap_reply({:reply, reply, inner}, state), do: {:reply, reply, %{state | inner: inner}}
 
-  defp wrap_reply({:reply, reply, inner, {:client_request, operation}}, state) do
-    case client_request_impl(operation, nil, %{state | inner: inner}) do
-      {:noreply, new_state} ->
-        {:reply, reply, new_state}
-    end
-  end
-
   defp wrap_reply({:reply, reply, inner, extra}, state) do
     {:reply, reply, %{state | inner: inner}, extra}
   end
@@ -2339,17 +2090,49 @@ defmodule VsrServer do
 
   defp wrap_noreply({:noreply, inner}, state), do: {:noreply, %{state | inner: inner}}
 
-  defp wrap_noreply({:noreply, inner, {:client_request, from, operation}}, state),
-    do: client_request_impl(operation, from, %{state | inner: inner})
-
-  defp wrap_noreply({:noreply, inner, {:client_request, operation}}, state),
-    do: client_request_impl(operation, nil, %{state | inner: inner})
-
   defp wrap_noreply({:noreply, inner, extra}, state),
     do: {:noreply, %{state | inner: inner}, extra}
 
   defp wrap_noreply({:stop, reason, inner}, state), do: {:stop, reason, %{state | inner: inner}}
   defp wrap_noreply(reply, _state), do: reply
+
+  defp route_vsr_message(vsr_message, state) do
+    case vsr_message do
+      %Request{} -> request_impl(vsr_message, state)
+      %GetRequestNumber{} -> get_request_number_impl(vsr_message, state)
+      %Prepare{} -> prepare_impl(vsr_message, state)
+      %PrepareOk{} -> prepare_ok_impl(vsr_message, state)
+      %Commit{} -> commit_impl(vsr_message, state)
+      %StartViewChange{} -> start_view_change_impl(vsr_message, state)
+      %DoViewChange{} -> do_view_change_impl(vsr_message, state)
+      %StartView{} -> start_view_impl(vsr_message, state)
+      %GetState{} -> get_state_impl(vsr_message, state)
+      %NewState{} -> new_state_impl(vsr_message, state)
+    end
+  end
+
+  # §8 (correction): the durable state is written before any message is sent
+  # (`send_to/3`, `broadcast/2`), and also whenever a callback changed it
+  # without sending anything, so that a restart loses nothing.
+  defp persist_changes(result, old_state) do
+    case result do
+      {:noreply, new_state} -> persist_if_changed(new_state, old_state)
+      {:noreply, new_state, _} -> persist_if_changed(new_state, old_state)
+      {:reply, _, new_state} -> persist_if_changed(new_state, old_state)
+      {:reply, _, new_state, _} -> persist_if_changed(new_state, old_state)
+      {:stop, _, _} -> :ok
+      {:stop, _, _, _} -> :ok
+    end
+
+    result
+  end
+
+  defp persist_if_changed(%{status: :uninitialized}, _old_state), do: :ok
+
+  defp persist_if_changed(new_state, old_state) do
+    if Map.take(new_state, @durable_fields) != Map.take(old_state, @durable_fields),
+      do: persist_durable_state(new_state)
+  end
 
   @log_callbacks [
     log_append: 2,

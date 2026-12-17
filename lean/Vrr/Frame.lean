@@ -60,8 +60,9 @@ structure ProcFacts (s : Sys c Cmd) (VL : Nat → List Cmd) (p : Replica c) : Pr
   no_dvc : (s.procs p).status = .viewChange → (s.procs p).dvcSent = false →
     ∀ L lnv k, Msg.doViewChange (s.procs p).viewNum L lnv k p.val ∉ s.msgs
   own_dvc : (s.procs p).status = .viewChange → (s.procs p).dvcSent = true →
-    Msg.doViewChange (s.procs p).viewNum (s.procs p).log (s.procs p).lastNormalView
-      (s.procs p).commitNum p.val ∈ s.msgs
+    ∃ k ≥ (s.procs p).commitNum,
+      Msg.doViewChange (s.procs p).viewNum (s.procs p).log (s.procs p).lastNormalView k p.val ∈
+        s.msgs
   leader_started : ∀ w, Started s w → primary c w = p → w ≤ (s.procs p).lastNormalView
 
 theorem Inv.procFacts {s : Sys c Cmd} {VL : Nat → List Cmd} (h : Inv s VL) (p : Replica c) :
@@ -162,8 +163,8 @@ theorem Frame.msgInv (hf : Frame s s' VL VL' p new) (h : Inv s VL) {m : Msg Cmd}
       omega
     exact Nat.le_trans (hlog hl) (pr.log (by omega)).length_le
   | commit v k =>
-    obtain ⟨w, hw, hch⟩ := hinv
-    exact ⟨w, hw, hf.chosen hch⟩
+    obtain ⟨hs, w, hw, hch⟩ := hinv
+    exact ⟨hf.started hs, w, hw, hf.chosen hch⟩
   | startViewChange _ _ => trivial
   | doViewChange v L lnv k q =>
     obtain ⟨p', rfl, hlt, hview, hpre, hlead, ⟨L₀, hsl, hL₀⟩, hk, ⟨w, hw, hch⟩, hhist,
@@ -239,7 +240,8 @@ theorem Frame.procFacts_of_eq (hf : Frame s s' VL VL' p new) (h : Inv s VL) {q :
     · exact hp.no_dvc hst hds _ _ _ hd
     · exact hdvc _ _ _ _ hd
   · intro hst hds
-    exact hf.mem (hp.own_dvc hst hds)
+    obtain ⟨k, hk, hm⟩ := hp.own_dvc hst hds
+    exact ⟨k, hk, hf.mem hm⟩
   · intro w' hs' hpw
     rcases hf.started_cases hs' with hs' | ⟨_, _, hsv'⟩
     · exact hp.leader_started w' hs' hpw

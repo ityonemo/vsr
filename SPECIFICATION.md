@@ -20,10 +20,17 @@ leaves a detail implicit ("the presentation ignores minor details", VRR §4.1,
 **(refinement)**. A refinement only makes explicit what the paper's
 correctness argument [VRR §8] already relies on. It never adds behaviour.
 
-In one place the paper's rule as written loses committed operations, and
-this document departs from it. That rule is marked **(correction)**, with the
-counterexample that makes it necessary. A correction changes as little as
-possible, so that the argument of VRR §8 goes through.
+Where the paper's rules as written lose committed operations or can stop
+making progress, this document departs from them. Each such rule is marked
+**(correction)** and comes with the counterexample that makes it necessary.
+A correction changes as little as possible, so that the argument of VRR §8
+goes through. These are the only deviations from the paper:
+
+| Section | Paper | Here | Why |
+|---|---|---|---|
+| §7 case 2 | A replica that hears of a later view cuts its log back to its `commit_number` at once. | It waits in view-change, keeps its log, and replaces the entries after `commit_number` only when NEW-STATE arrives. | Safety: cutting the log early can lose a committed operation (5-replica counterexample in §7). |
+| §7 | A replica that installs NEW-STATE sends nothing. | It sends PREPARE-OK for its new op-number, as §6.4 does after START-VIEW. | Liveness: otherwise, with exactly `f + 1` replicas up, the primary can wait forever for that backup's acknowledgement (§7). |
+| §8 | A crashed replica recovers its state from the others, without disk. | A replica writes its state to disk before sending anything, and restarts from it. | Safety: diskless recovery can lose a committed operation (3-replica counterexample in §8). |
 
 How a particular implementation conforms to this specification is recorded
 separately, in [`CONFORMANCE.md`](CONFORMANCE.md), which follows the same
@@ -434,8 +441,13 @@ On NEW-STATE `v, l, n, k`, if the receiver is still in view `v` **(refinement)**
   `op_number := n`, `last_normal_view := v` and `status := normal`.
 
 In both cases it then updates `client_table` and executes committed
-operations up to `k` as in §5.5. State transfer never moves `view_number` or
-`commit_number` backwards.
+operations up to `k` as in §5.5. **(correction)** It then sends PREPARE-OK
+`v, n, i` to the primary of view `v`, as replicas do after START-VIEW (§6.4).
+The paper sends nothing here. *Why:* if exactly `f + 1` replicas are up, the
+primary needs a PREPARE-OK from every backup among them. A backup that
+caught up by state transfer would otherwise never acknowledge the operations
+it received, and unless more requests arrive the primary could never commit
+them. State transfer never moves `view_number` or `commit_number` backwards.
 
 ---
 
@@ -447,13 +459,29 @@ failed. Otherwise it might forget that it prepared an operation. That
 operation could then be known to fewer than a quorum even though it
 committed, and be lost in a view change [VRR §4.3].
 
-The protocol meets this requirement **without writing to disk**:
+**(correction)** A replica writes its state to disk before it sends any
+message, and after a crash it reloads that state and carries on. The state
+written is `view_number`, `status`, `log` (so `op_number`),
+`commit_number`, `last_normal_view`, and whether it has sent DO-VIEW-CHANGE
+in its view. `commit_number` must be durable too. A primary that came back
+with a lower one could stall: backups do not acknowledge, after START-VIEW,
+operations it marked committed (§6.4), so the primary could not commit them
+again. The `client_table` and the service state are rebuilt from the
+log. A replica that restarts this way has not forgotten anything it did
+before the crash, so it needs no recovery protocol [VRR §4.3]. The
+`recovering` status and the RECOVERY and RECOVERY-RESPONSE messages are not
+used.
+
+A replica whose disk is lost cannot rejoin under its old identity: a blank
+replacement is the diskless case above. Replacing it needs reconfiguration
+[VRR §7], which this document does not cover.
+
+The paper rejects writing to disk in normal operation because of its cost,
+and instead recovers a replica from the others without disk, as follows
+[VRR §4.3]:
 
 1. When a node comes back up after a crash, it sets `status := recovering`.
-   It needs the configuration: it can wait for messages from other group
-   members and fetch the configuration from one of them, or keep the
-   configuration on disk. It sends RECOVERY `i, x` to all other replicas,
-   where `x` is a nonce.
+   It sends RECOVERY `i, x` to all other replicas, where `x` is a fresh nonce.
 2. Replica `j` answers a RECOVERY only when its `status` is `normal`. It
    sends RECOVERY-RESPONSE `v, x, l, n, k, j`, where `v` is its view-number and
    `x` is the nonce from the RECOVERY message. If `j` is the primary of its
@@ -465,24 +493,26 @@ The protocol meets this requirement **without writing to disk**:
    its state from that primary, sets `status := normal`, and the recovery is
    complete.
 
-While a replica is `recovering` it takes part in neither request processing
-nor view changes. If a view change is in progress and the recovering replica
-would be the new primary, that view change cannot complete. The group then
-moves on to a further view change [VRR §4.3].
+*Why it is replaced.* The messages a replica sent before it crashed stay in
+the network and still count, but the replica forgets them and may recover
+into an earlier view. With `n = 3` and replicas R0–R2, in view 0 with primary
+R0:
 
-The nonce must be fresh for each recovery, for example from a clock that
-always advances or from a counter kept on disk. Without it, a replica could
-combine responses to an earlier RECOVERY with responses to the current one
-and miss the latest state [VRR §8.2].
+1. R1 times out and sends START-VIEW-CHANGE for view 1, then crashes and
+   recovers into view 0 from R0 and R2.
+2. R2 times out and, with R1's old START-VIEW-CHANGE, sends DO-VIEW-CHANGE for
+   view 1 with its empty log. It crashes and recovers into view 0 from R0 and
+   R1.
+3. R0 prepares an operation `a`, R2 acknowledges it, and R0 commits it.
+4. R1 times out again and sends its own DO-VIEW-CHANGE for view 1. As primary
+   of view 1 it starts the view from that and R2's old DO-VIEW-CHANGE, two
+   empty logs.
+5. R1 prepares `b` and R2 acknowledges it, so R1 commits `b` at the position
+   where R0 committed `a`.
 
-**Disk-based alternative.** If a node records its state on disk before
-sending messages, it can rejoin as soon as it has reloaded that state: it has
-not forgotten anything it did before the crash. The original VR used this
-approach for the view change [VRR §4.3, §8.2]. The paper rejects it for
-normal operation because of the cost. The state written must include
-everything a node needs to resume as if it had never failed. A node that
-reloaded its log but not its view-number could accept PREPAREs from a deposed
-primary.
+No more than `f` replicas are ever recovering at once. Production
+implementations of VR, such as TigerBeetle, write the log and view state to
+disk before they acknowledge or take part in a view change.
 
 ### 8.1 Client recovery [VRR §4.5]
 
@@ -509,9 +539,8 @@ some replica executed op `n` while in view `w`.
 Checked after every step:
 
 - **I1–I6** (§3.1).
-- **M1** `view_number` never decreases while the replica is up. A crash loses
-  it (§8); S8 states what recovery restores.
-- **M2** `commit_number` never decreases while the replica is up, and
+- **M1** `view_number` never decreases, across crashes too (§8).
+- **M2** `commit_number` never decreases, across crashes too (§8), and
   executed operations are never undone.
 - **M3** While a replica stays `normal` in one view, its log only grows: each
   step extends the previous log.
@@ -540,8 +569,10 @@ Checked after every step:
   its operation at that operation's position in the agreed order (S1). The
   history of requests and replies is linearizable with respect to the
   service's sequential behaviour.
-- **S8 Recovery.** A replica that leaves `recovering` has a state at least as
-  recent as the one it had when it failed [VRR §8.2].
+- **S8 Recovery.** A replica that restarts after a crash has the state it had
+  when it failed (§8). (The
+  paper's diskless recovery aims at a state at least as recent [VRR §8.2],
+  and does not achieve it.)
 
 ### 9.3 Liveness properties [VRR §8.1, §8.2]
 
@@ -555,9 +586,8 @@ needlessly. They are not guaranteed in a network that is asynchronous forever.
   that view starts.
 - **L3 Catch-up.** A replica that can communicate with a quorum eventually
   reaches that quorum's commit-number.
-- **L4 Recovery.** If no more than `f` replicas fail at the same time, a
-  recovering replica eventually receives `f + 1` RECOVERY-RESPONSEs and
-  recovers.
+- **L4 Recovery.** A replica that restarts and can communicate with a quorum
+  in a started view eventually catches up with it (L3).
 
 ---
 

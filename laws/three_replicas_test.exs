@@ -16,7 +16,7 @@ defmodule Vsr.Laws.ThreeReplicasTest do
   @moduletag timeout: :infinity
 
   replica = fn node_id ->
-    {VsrServer,
+    {Vsr.Laws.RefinedServer,
      {Vsr.LawKv,
       node_id: node_id,
       replicas: [:r0, :r1, :r2],
@@ -32,7 +32,9 @@ defmodule Vsr.Laws.ThreeReplicasTest do
   laws "three replicas" do
     Vsr.Laws.Setup.declarations()
 
-    def replicas(servers), do: [hd(servers.r0), hd(servers.r1), hd(servers.r2)]
+    def vsr([replica]), do: replica.state.vsr
+
+    def replicas(servers), do: Enum.map([servers.r0, servers.r1, servers.r2], &%{state: vsr(&1)})
 
     server_law normal_operation,
       servers: [r0: @r0, r1: @r1, r2: @r2],
@@ -40,15 +42,36 @@ defmodule Vsr.Laws.ThreeReplicasTest do
       instances: 1,
       turns: 2,
       invariants: [
-        r0: Properties.well_formed?(state),
-        r1: Properties.well_formed?(state),
-        r2: Properties.well_formed?(state)
+        r0: Properties.well_formed?(state.vsr),
+        r1: Properties.well_formed?(state.vsr),
+        r2: Properties.well_formed?(state.vsr)
       ],
       ensures:
         Properties.agreement?(replicas(servers)) and
-          Properties.replies_match?(hd(servers.r0).state, clients.clients) and
-          Properties.at_most_once?(hd(servers.r0).state),
+          Properties.replies_match?(vsr(servers.r0), clients.clients) and
+          Properties.at_most_once?(vsr(servers.r0)),
       # VsrServer enumerates maps, whose order only compiled code computes.
+      trust: :native,
+      proof: ~LEAN"""
+      first | lynx_check (depth := 64) | lynx_counterexample (depth := 64)
+      """
+
+    # Two clients with one request each, so their PREPAREs, PREPARE-OKs and
+    # COMMITs interleave.
+    server_law two_clients,
+      servers: [r0: @r0, r1: @r1, r2: @r2],
+      clients: [clients: {Vsr.Laws.Client, :r0}],
+      instances: 2,
+      turns: 1,
+      invariants: [
+        r0: Properties.well_formed?(state.vsr),
+        r1: Properties.well_formed?(state.vsr),
+        r2: Properties.well_formed?(state.vsr)
+      ],
+      ensures:
+        Properties.agreement?(replicas(servers)) and
+          Properties.replies_match?(vsr(servers.r0), clients.clients) and
+          Properties.at_most_once?(vsr(servers.r0)),
       trust: :native,
       proof: ~LEAN"""
       first | lynx_check (depth := 64) | lynx_counterexample (depth := 64)

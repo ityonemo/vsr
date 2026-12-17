@@ -94,8 +94,8 @@ defmodule HeartbeatTest do
 
     # Simulate receiving heartbeat
     telemetry_ref = TelemetryHelper.expect([:timer, :heartbeat_received])
-    heartbeat = %Vsr.Message.Heartbeat{}
-    VsrServer.vsr_send(replica2, heartbeat)
+    # COMMIT from the primary of the view is the heartbeat (§5.6).
+    VsrServer.vsr_send(replica2, %Vsr.Message.Commit{view: 0, commit_number: 0})
 
     # Wait for heartbeat to be processed
     TelemetryHelper.wait_for(telemetry_ref)
@@ -114,7 +114,7 @@ defmodule HeartbeatTest do
     node_b = :"hbt_b_#{unique_id}"
     node_c = :"hbt_c_#{unique_id}"
 
-    primary =
+    _primary =
       start_supervised!(
         {Vsr.ListKv,
          [
@@ -163,8 +163,10 @@ defmodule HeartbeatTest do
     # Attach timeout listener BEFORE stopping primary so we can't miss the event
     telemetry_ref2 = TelemetryHelper.expect([:timer, :primary_timeout])
 
-    # Stop the actual primary to simulate failure
-    GenServer.stop(primary, :shutdown)
+    # Stop the actual primary to simulate failure. stop_supervised! removes
+    # it from the test supervisor, which would otherwise restart it under
+    # the same name.
+    stop_supervised!(:"hbt_a_#{unique_id}")
 
     # Register a dummy process under the dead primary's name so that
     # the backups' broadcast in start_manual_view_change doesn't crash

@@ -13,8 +13,8 @@ defmodule Maelstrom.Message.MessageTest do
   alias Vsr.Message.Prepare
   alias Vsr.Message.PrepareOk
   alias Vsr.Message.Commit
-  alias Vsr.Message.ClientRequest
-  alias Vsr.Message.Heartbeat
+  alias Vsr.Message.Request
+  alias Maelstrom.Message.ClientReply
 
   describe "from_json_map/1" do
     test "converts Maelstrom init message correctly" do
@@ -295,9 +295,8 @@ defmodule Maelstrom.Message.MessageTest do
           op_number: 5,
           operation: ["write", "key", "value"],
           commit_number: 4,
-          from: "client_ref",
-          # Required field
-          leader_id: "n0"
+          client_id: "client_ref",
+          request_number: 1
         })
 
       json_map = JSON.encode!(prepare_message) |> JSON.decode!()
@@ -312,8 +311,8 @@ defmodule Maelstrom.Message.MessageTest do
                  op_number: 5,
                  operation: ["write", "key", "value"],
                  commit_number: 4,
-                 from: "client_ref",
-                 leader_id: "n0"
+                 client_id: "client_ref",
+                 request_number: 1
                }
              } = result
     end
@@ -366,60 +365,40 @@ defmodule Maelstrom.Message.MessageTest do
              } = result
     end
 
-    test "converts VSR client_request message correctly" do
-      # Generate JSON by encoding a proper struct
-      client_request_message =
-        Message.new("c0", "n0", %Vsr.Message.ClientRequest{
+    test "converts VSR request message correctly" do
+      request_message =
+        Message.new("n1", "n0", %Vsr.Message.Request{
           operation: ["read", "key"],
-          from: "client_ref",
-          read_only: true,
-          client_key: "unique_key",
-          # Required field
-          client_id: "test_client",
-          # Required field
-          request_id: 42
+          client_id: ["n1", "c1", 7],
+          request_number: 42
         })
 
-      json_map = JSON.encode!(client_request_message) |> JSON.decode!()
-
-      result = Message.from_json_map(json_map)
+      json_map = JSON.encode!(request_message) |> JSON.decode!()
 
       assert %Message{
-               src: "c0",
+               src: "n1",
                dest: "n0",
-               body: %ClientRequest{
+               body: %Request{
                  operation: ["read", "key"],
-                 from: "client_ref",
-                 read_only: true,
-                 client_key: "unique_key",
-                 client_id: "test_client",
-                 request_id: 42
+                 client_id: ["n1", "c1", 7],
+                 request_number: 42
                }
-             } = result
+             } = Message.from_json_map(json_map)
     end
 
-    test "converts VSR heartbeat message correctly" do
-      # Generate JSON by encoding a proper struct
-      heartbeat_message =
-        Message.new("n0", "n1", %Vsr.Message.Heartbeat{
-          # Required field
-          view: 1,
-          # Required field
-          leader_id: "n0"
-        })
+    test "converts a client reply, carrying an Erlang result, correctly" do
+      reply = %Vsr.Message.Reply{view: 2, request_number: 3, result: {:error, :not_found}}
+      client_reply = %ClientReply{client_id: ["n1", "c1", 7], message: reply}
 
-      json_map = JSON.encode!(heartbeat_message) |> JSON.decode!()
+      json_map = Message.new("n0", "n1", client_reply) |> JSON.encode!() |> JSON.decode!()
 
-      result = Message.from_json_map(json_map)
+      assert %Message{body: ^client_reply} = Message.from_json_map(json_map)
+    end
 
-      assert %Message{
-               src: "n0",
-               dest: "n1",
-               body: %Heartbeat{
-                 view: 1,
-                 leader_id: "n0"
-               }
-             } = result
+    test "converts a get_request_number message correctly" do
+      message = Message.new("n1", "n0", %Vsr.Message.GetRequestNumber{client_id: ["n1", "c1", 7]})
+      json_map = message |> JSON.encode!() |> JSON.decode!()
+      assert Message.from_json_map(json_map) == message
     end
 
     test "handles complex nested data structures" do
@@ -430,9 +409,8 @@ defmodule Maelstrom.Message.MessageTest do
           op_number: 5,
           operation: %{"type" => "write", "key" => "foo", "value" => %{"nested" => true}},
           commit_number: 4,
-          from: %{"client" => "test", "ref" => "abc123"},
-          # Required field
-          leader_id: "n0"
+          client_id: %{"client" => "test", "ref" => "abc123"},
+          request_number: 1
         })
 
       json_map = JSON.encode!(complex_prepare_message) |> JSON.decode!()
@@ -447,8 +425,8 @@ defmodule Maelstrom.Message.MessageTest do
                  op_number: 5,
                  operation: %{"type" => "write", "key" => "foo", "value" => %{"nested" => true}},
                  commit_number: 4,
-                 from: %{"client" => "test", "ref" => "abc123"},
-                 leader_id: "n0"
+                 client_id: %{"client" => "test", "ref" => "abc123"},
+                 request_number: 1
                }
              } = result
     end
@@ -503,7 +481,8 @@ defmodule Maelstrom.Message.MessageTest do
         op_number: 5,
         operation: ["write", "key", "value"],
         commit_number: 4,
-        from: "ref"
+        client_id: "ref",
+        request_number: 1
       }
 
       message = Maelstrom.Message.new("n0", "n1", body)
@@ -537,16 +516,15 @@ defmodule Maelstrom.Message.MessageTest do
     end
 
     test "VSR messages can be JSON encoded" do
-      from_tuple = {self(), make_ref()}
-      from_hash = :erlang.phash2(from_tuple)
+      client_id = ["n0", "c1", 1]
 
       prepare = %Prepare{
         view: 1,
         op_number: 5,
         operation: ["write", "key", "value"],
         commit_number: 4,
-        # Use hash instead of tuple for JSON encoding
-        from: from_hash
+        client_id: client_id,
+        request_number: 1
       }
 
       message = Maelstrom.Message.new("n0", "n1", prepare)
@@ -563,13 +541,10 @@ defmodule Maelstrom.Message.MessageTest do
                  "op_number" => 5,
                  "operation" => ["write", "key", "value"],
                  "commit_number" => 4,
-                 "from" => ^from_hash
+                 "client_id" => ^client_id,
+                 "request_number" => 1
                }
              } = decoded
-
-      # Note: The from_tuple to from_hash translation is now handled by MaelstromKv's ETS table
-      # This test just verifies that the JSON encoding/decoding works correctly with hashes
-      assert is_integer(from_hash)
     end
   end
 
@@ -595,7 +570,7 @@ defmodule Maelstrom.Message.MessageTest do
 
     test "VSR prepare message round-trip" do
       # Generate JSON by encoding a proper struct  
-      from_hash = 123_456_789
+      client_id = ["n0", "c1", 1]
 
       original_message =
         Message.new("n0", "n1", %Vsr.Message.Prepare{
@@ -603,9 +578,8 @@ defmodule Maelstrom.Message.MessageTest do
           op_number: 5,
           operation: ["write", "key", "value"],
           commit_number: 4,
-          from: from_hash,
-          # Required field
-          leader_id: "n0"
+          client_id: client_id,
+          request_number: 1
         })
 
       # Test round-trip: struct -> JSON -> struct

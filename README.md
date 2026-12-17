@@ -14,7 +14,8 @@ A distributed consensus system implementing the Viewstamped Replication (VSR) pr
 
 ✅ **Implemented Components**
 - Sequential operation validation with gap detection
-- Heartbeat mechanism for failure detection
+- COMMIT as the primary's heartbeat, for failure detection
+- Client proxy (`Vsr.Client`): one outstanding request, re-sent to every replica on timeout; a restarted client recovers its request number from `f + 1` replicas
 - Automatic view change triggering on primary timeout
 - Memory management (cleanup of committed operation metadata)
 - Pluggable state machines, log storage, and communication layers
@@ -28,11 +29,6 @@ A distributed consensus system implementing the Viewstamped Replication (VSR) pr
 - See [TELEMETRY_EVENTS.md](TELEMETRY_EVENTS.md) for complete event documentation
 
 ## Current Limitations
-
-⚠️ **Client Request Deduplication**: Currently only implemented for read-only operations. Write operations may be processed multiple times if clients retry requests due to network timeouts. This does not affect VSR protocol correctness or safety properties, but may impact user experience.
-
-- **Workaround**: Implement request deduplication at the application layer using unique request IDs
-- **Future Work**: Full write operation deduplication requires propagating client identifiers through the entire VSR protocol
 
 ⚠️ **No Reconfiguration Support**: The implementation assumes a static cluster with fixed membership. Dynamic addition or removal of replicas (reconfiguration protocol from the VSR paper) is not currently supported.
 

@@ -81,12 +81,15 @@ defmodule QuorumTest do
         id: :"replica2_#{unique_id}"
       )
 
-    # Should fail with no quorum (2 nodes out of cluster_size=5 is not > 2.5)
-    assert {:error, :no_quorum} = Vsr.ListKv.write(replica1, "no_quorum_test", "should_fail")
+    # Two of five replicas are not a quorum, so the request never commits: the
+    # client keeps re-sending it and gets no reply (§5.2, §5.7).
+    {:ok, client} = Vsr.Client.start(replicas: [node1_id, node2_id], retry_interval: 50)
 
-    # Read operations currently also fail with no_quorum - this may be the expected VSR behavior
-    # since read linearizability might require consensus in this implementation
-    assert {:error, :no_quorum} = Vsr.ListKv.read(replica1, "no_quorum_test")
+    assert {:timeout, _} =
+             catch_exit(Vsr.Client.request(client, {:write, "no_quorum_test", "x"}, 300))
+
+    Vsr.Client.stop(client)
+    assert VsrServer.dump(replica1).commit_number == 0
   end
 
   test "quorum function should use cluster_size consistently" do

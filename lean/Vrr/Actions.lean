@@ -68,8 +68,8 @@ theorem frame_same {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c}
   new_dvc := fun v L lnv k q h => absurd h (hdvc v L lnv k q)
 
 /-- The invariant holds after a step, with view logs `VL'` related to the old ones by a frame. -/
-def StepInv (s s' : Sys c Cmd) (VL : Nat → List Cmd) : Prop :=
-  ∃ VL' p new, Frame s s' VL VL' p new ∧ Inv s' VL'
+def StepInv (s s' : Sys c Cmd) (VL : Nat → List Cmd) (p : Replica c) : Prop :=
+  ∃ VL' new, Frame s s' VL VL' p new ∧ Inv s' VL'
 
 /-- When the view logs stay and no view starts, duplicate-free view logs carry over. -/
 theorem nodup_same {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c}
@@ -85,7 +85,7 @@ theorem step_unchanged {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c
     (h : Inv s VL) (hps : s'.procs = s.procs) (hms : s'.msgs = s.msgs ++ [x])
     (hxok : ∀ v n q, x ≠ Msg.prepareOk v n q) (hxsv : ∀ v L k, x ≠ Msg.startView v L k)
     (hxdvc : ∀ v L lnv k q, x ≠ Msg.doViewChange v L lnv k q)
-    (hx : Frame s s' VL VL p [x] → MsgInv s' VL x) : StepInv s s' VL := by
+    (hx : Frame s s' VL VL p [x] → MsgInv s' VL x) : StepInv s s' VL p := by
   have hsv : ∀ v L k, Msg.startView v L k ∉ [x] := fun v L k hm => hxsv v L k (mem_single_msg hm).symm
   have hf : Frame s s' VL VL p [x] :=
     frame_same (congrFun hps p) (fun q _ => congrFun hps q) hms (Progress.refl _)
@@ -95,7 +95,7 @@ theorem step_unchanged {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c
     hf.procFacts_of_eq h (congrFun hps p) (fun _ _ hne => absurd rfl hne)
       (fun v L lnv k hm => hxdvc v L lnv k _ (mem_single_msg hm).symm)
       (fun v L k hm => absurd hm (hsv v L k))
-  refine ⟨VL, p, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
+  refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
   intro m hm
   rw [mem_single_msg hm]
   exact hx hf
@@ -106,7 +106,7 @@ variable {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c}
 
 /-! ## Normal operation -/
 
-theorem step_clientRequest (h : Inv s VL) (hstep : clientRequest p s s') : StepInv s s' VL := by
+theorem step_clientRequest (h : Inv s VL) (hstep : clientRequest p s s') : StepInv s s' VL p := by
   obtain ⟨hn, hl, cmd, hcmd, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hp := h.procFacts p
@@ -172,7 +172,7 @@ theorem step_clientRequest (h : Inv s VL) (hstep : clientRequest p s s') : StepI
       rcases hf.started_cases hs' with hs' | ⟨_, _, hsv⟩
       · exact hp.leader_started w' hs' hpw
       · simp at hsv
-  refine ⟨VL', p, _, hf, inv_of_frame hf h hfacts ?_ ?_⟩
+  refine ⟨VL', _, hf, inv_of_frame hf h hfacts ?_ ?_⟩
   · intro m hm
     rw [mem_single_msg hm]
     refine ⟨hf.started hstarted, by omega, ?_, ?_, by omega, w, by omega, hf.chosen hch⟩
@@ -194,15 +194,18 @@ theorem step_clientRequest (h : Inv s VL) (hstep : clientRequest p s s') : StepI
         exact h.started_nodup v hs
     · simp at hsv
 
-theorem step_sendCommit (h : Inv s VL) (hstep : sendCommit p s s') : StepInv s s' VL := by
-  obtain ⟨_, _, hps, hms⟩ := hstep
+theorem step_sendCommit (h : Inv s VL) (hstep : sendCommit p s s') : StepInv s s' VL p := by
+  obtain ⟨hn, _, hps, hms⟩ := hstep
   have hp := h.procFacts p
   refine step_unchanged (p := p) h hps hms (by simp) (by simp) (by simp) ?_
   intro hf
   obtain ⟨w, hw, hch⟩ := hp.commit_chosen
-  exact ⟨w, Nat.le_trans hw hp.lnv_le_view, hf.chosen hch⟩
+  obtain ⟨L, hsl, _⟩ := hp.start_log
+  have hlnv : (s.procs p).lastNormalView = (s.procs p).viewNum := hp.normal_iff.mp hn
+  exact ⟨hf.started (hlnv ▸ startLog_started hsl), w, Nat.le_trans hw hp.lnv_le_view,
+    hf.chosen hch⟩
 
-theorem step_commitOps (h : Inv s VL) (hstep : commitOps p s s') : StepInv s s' VL := by
+theorem step_commitOps (h : Inv s VL) (hstep : commitOps p s s') : StepInv s s' VL p := by
   obtain ⟨hn, hl, k, _, hkl, hcard, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hp := h.procFacts p
@@ -244,9 +247,9 @@ theorem step_commitOps (h : Inv s VL) (hstep : commitOps p s s') : StepInv s s' 
       rcases hf.started_cases hs' with hs' | ⟨_, _, hsv⟩
       · exact hp.leader_started w' hs' hpw
       · simp at hsv
-  exact ⟨VL, p, _, hf, inv_of_frame hf h hfacts (by simp) (nodup_same hf h (by simp))⟩
+  exact ⟨VL, _, hf, inv_of_frame hf h hfacts (by simp) (nodup_same hf h (by simp))⟩
 
-theorem step_acceptPrepare (h : Inv s VL) (hstep : acceptPrepare p s s') : StepInv s s' VL := by
+theorem step_acceptPrepare (h : Inv s VL) (hstep : acceptPrepare p s s') : StepInv s s' VL p := by
   obtain ⟨hn, hnp, cmd, n, k, hmem, hn', hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hp := h.procFacts p
@@ -299,7 +302,7 @@ theorem step_acceptPrepare (h : Inv s VL) (hstep : acceptPrepare p s s') : StepI
       rcases hf.started_cases hs' with hs' | ⟨_, _, hsv⟩
       · exact hp.leader_started w' hs' hpw
       · simp at hsv
-  refine ⟨VL, p, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv')⟩
+  refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv')⟩
   intro m hm
   rw [mem_single_msg hm]
   refine ⟨p, rfl, hf.started hsv, by omega, ?_, ?_⟩
@@ -311,12 +314,12 @@ theorem step_acceptPrepare (h : Inv s VL) (hstep : acceptPrepare p s s') : StepI
     show (s.procs p).log.length + 1 ≤ ((s.procs p).log ++ [cmd]).length
     simp
 
-theorem step_acceptCommit (h : Inv s VL) (hstep : acceptCommit p s s') : StepInv s s' VL := by
+theorem step_acceptCommit (h : Inv s VL) (hstep : acceptCommit p s s') : StepInv s s' VL p := by
   obtain ⟨hn, _, k, hmem, hlt, hkl, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hp := h.procFacts p
   have hlnv : (s.procs p).lastNormalView = (s.procs p).viewNum := hp.normal_iff.mp hn
-  obtain ⟨w, hw, hch⟩ := h.msg_inv _ hmem
+  obtain ⟨_, w, hw, hch⟩ := h.msg_inv _ hmem
   obtain ⟨L, hsl, hL⟩ := hp.start_log
   have hms' : s'.msgs = s.msgs ++ [] := by rw [hms, List.append_nil]
   have hf : Frame s s' VL VL p [] :=
@@ -341,7 +344,7 @@ theorem step_acceptCommit (h : Inv s VL) (hstep : acceptCommit p s s') : StepInv
       rcases hf.started_cases hs' with hs' | ⟨_, _, hsv⟩
       · exact hp.leader_started w' hs' hpw
       · simp at hsv
-  exact ⟨VL, p, _, hf, inv_of_frame hf h hfacts (by simp) (nodup_same hf h (by simp))⟩
+  exact ⟨VL, _, hf, inv_of_frame hf h hfacts (by simp) (nodup_same hf h (by simp))⟩
 
 /-! ## View change -/
 
@@ -355,7 +358,7 @@ theorem step_moveView (h : Inv s VL) {w : Nat} {x : Msg Cmd}
     (hself : s'.procs p =
       { s.procs p with viewNum := w, status := .viewChange, dvcSent := false })
     (hother : ∀ q, q ≠ p → s'.procs q = s.procs q) (hms : s'.msgs = s.msgs ++ [x])
-    (hx : x = .startViewChange w p.val ∨ ∃ n', x = .getState w n' p.val) : StepInv s s' VL := by
+    (hx : x = .startViewChange w p.val ∨ ∃ n', x = .getState w n' p.val) : StepInv s s' VL p := by
   have hp := h.procFacts p
   obtain ⟨L, hsl, hL⟩ := hp.start_log
   obtain ⟨w₀, hw₀, hch₀⟩ := hp.commit_chosen
@@ -404,13 +407,13 @@ theorem step_moveView (h : Inv s VL) {w : Nat} {x : Msg Cmd}
       rcases hf.started_cases hs' with hs' | ⟨_, _, hsv'⟩
       · exact hp.leader_started w' hs' hpw
       · exact absurd hsv' (hsv _ _ _)
-  refine ⟨VL, p, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
+  refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
   intro m hm
   rw [mem_single_msg hm]
   rcases hx with rfl | ⟨_, rfl⟩ <;> trivial
 
 theorem step_startViewChange (h : Inv s VL) {w : Nat} (hstep : startViewChange p s s' w) :
-    StepInv s s' VL := by
+    StepInv s s' VL p := by
   obtain ⟨_, hlt, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hif : (if (s.procs p).status = .normal then (s.procs p).viewNum
@@ -422,7 +425,7 @@ theorem step_startViewChange (h : Inv s VL) {w : Nat} (hstep : startViewChange p
   exact step_moveView h hlt (by rw [hself, hif]) hother hms (Or.inl rfl)
 
 theorem step_sendDoViewChange (h : Inv s VL) (hstep : sendDoViewChange p s s') :
-    StepInv s s' VL := by
+    StepInv s s' VL p := by
   obtain ⟨hst, hds, _, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hp := h.procFacts p
@@ -472,12 +475,12 @@ theorem step_sendDoViewChange (h : Inv s VL) (hstep : sendDoViewChange p s s') :
     · intro _ e
       cases e
     · intro _ _
-      exact hnewmem
+      exact ⟨_, Nat.le_refl _, hnewmem⟩
     · intro w' hs' hpw
       rcases hf.started_cases hs' with hs' | ⟨_, _, hsv'⟩
       · exact hp.leader_started w' hs' hpw
       · simp at hsv'
-  refine ⟨VL, p, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
+  refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
   intro m hm
   rw [mem_single_msg hm]
   refine ⟨p, rfl, by omega, ?_, hp.log_prefix, hp.leader_log, ⟨L, hf.startLog hsl, hL⟩,
@@ -528,7 +531,7 @@ theorem startView_commit (h : Inv s VL) {w : Nat} {Q : List (Msg Cmd)} (hQ : Dvc
     have := hpre.length_le
     rwa [chosen_take_length hch₂] at this
 
-theorem step_startView (h : Inv s VL) (hstep : startView p s s') : StepInv s s' VL := by
+theorem step_startView (h : Inv s VL) (hstep : startView p s s') : StepInv s s' VL p := by
   obtain ⟨hst, hpw, Q, hQm, hQnd, hQs, hpQ, L, lnvd, kd, jd, hd, hmax, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hp := h.procFacts p
@@ -557,9 +560,11 @@ theorem step_startView (h : Inv s VL) (hstep : startView p s s') : StepInv s s' 
     cases hds : (s.procs p).dvcSent
     · exact absurd hm' (hp.no_dvc hst hds _ _ _)
     · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, huniq⟩ := h.msg_inv _ hm'
-      obtain ⟨_, _, hk⟩ := huniq _ _ _ (hp.own_dvc hst hds)
-      rw [hk]
-      exact le_foldl_max (List.mem_map.mpr ⟨_, hm, (rfl : dvcCommit _ = k₂)⟩) 0
+      obtain ⟨k, hkc, hown⟩ := hp.own_dvc hst hds
+      obtain ⟨_, _, hk⟩ := huniq _ _ _ hown
+      rw [hk] at hkc
+      exact Nat.le_trans hkc
+        (le_foldl_max (List.mem_map.mpr ⟨_, hm, (rfl : dvcCommit _ = k₂)⟩) 0)
   obtain ⟨VL', hVLv, hVLu⟩ : ∃ VL' : Nat → List Cmd,
       VL' (s.procs p).viewNum = L ∧ ∀ u, u ≠ (s.procs p).viewNum → VL' u = VL u :=
     ⟨update VL (s.procs p).viewNum L, by simp [update], fun u hu => by simp [update, hu]⟩
@@ -621,7 +626,7 @@ theorem step_startView (h : Inv s VL) (hstep : startView p s s') : StepInv s s' 
         omega
       · simp only [List.mem_singleton, Msg.startView.injEq] at hsv'
         omega
-  refine ⟨VL', p, _, hf, inv_of_frame hf h hfacts ?_ ?_⟩
+  refine ⟨VL', _, hf, inv_of_frame hf h hfacts ?_ ?_⟩
   · intro m hm
     rw [mem_single_msg hm]
     refine ⟨by omega, by rw [hVLv]; exact prefix_self _, ?_, hKL,
@@ -644,7 +649,7 @@ theorem step_startView (h : Inv s VL) (hstep : startView p s s') : StepInv s s' 
       exact hLpre.sublist.nodup (h.started_nodup _ (startLog_started hsl₀))
 
 theorem step_acceptStartView (h : Inv s VL) (hstep : acceptStartView p s s') :
-    StepInv s s' VL := by
+    StepInv s s' VL p := by
   obtain ⟨_, w, L, k, hmem, hpw, hcond, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   obtain ⟨new, hms, hnewmem⟩ : ∃ new, s'.msgs = s.msgs ++ new ∧
@@ -714,7 +719,7 @@ theorem step_acceptStartView (h : Inv s VL) (hstep : acceptStartView p s s') :
         show w' ≤ w
         omega
       · exact absurd hsv' (hsv _ _ _)
-  refine ⟨VL, p, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
+  refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h hsv)⟩
   intro m hm
   rw [hnewmem m hm]
   refine ⟨p, rfl, hf.started hstarted, hLw.length_le, ?_, ?_⟩
@@ -726,17 +731,17 @@ theorem step_acceptStartView (h : Inv s VL) (hstep : acceptStartView p s s') :
 
 /-! ## State transfer -/
 
-theorem step_laterView (h : Inv s VL) (hstep : laterView p s s') : StepInv s s' VL := by
+theorem step_laterView (h : Inv s VL) (hstep : laterView p s s') : StepInv s s' VL p := by
   obtain ⟨hn, _, w, _, _, hlt, hps, hms⟩ := hstep
   obtain ⟨hself, hother⟩ := procs_of_update hps
   have hlnv : (s.procs p).lastNormalView = (s.procs p).viewNum := (h.normal_iff p).mp hn
   exact step_moveView h hlt (by rw [hself, ← hlnv]) hother hms (Or.inr ⟨_, rfl⟩)
 
-theorem step_requestState (h : Inv s VL) (hstep : requestState p s s') : StepInv s s' VL := by
+theorem step_requestState (h : Inv s VL) (hstep : requestState p s s') : StepInv s s' VL p := by
   obtain ⟨_, hps, hms⟩ := hstep
   exact step_unchanged (p := p) h hps hms (by simp) (by simp) (by simp) (fun _ => trivial)
 
-theorem step_answerGetState (h : Inv s VL) (hstep : answerGetState p s s') : StepInv s s' VL := by
+theorem step_answerGetState (h : Inv s VL) (hstep : answerGetState p s s') : StepInv s s' VL p := by
   obtain ⟨hn, n', i, _, _, hn'l, hps, hms⟩ := hstep
   have hp := h.procFacts p
   have hlnv : (s.procs p).lastNormalView = (s.procs p).viewNum := hp.normal_iff.mp hn
@@ -752,14 +757,18 @@ theorem step_answerGetState (h : Inv s VL) (hstep : answerGetState p s s') : Ste
     hp.commit_le, w, by omega, hf.chosen hch⟩
 
 theorem step_acceptNewState (h : Inv s VL) (hstep : acceptNewState p s s') :
-    StepInv s s' VL := by
+    StepInv s s' VL p := by
   obtain ⟨l, n, k, hmem, _, hcase, hms⟩ := hstep
   have hp := h.procFacts p
   have hlv := hp.lnv_le_view
   obtain ⟨hs, R, hR, hRn, _, hl, ⟨L₀, hsl₀, hL₀⟩, hk, w₁, hw₁, hch₁⟩ := h.msg_inv _ hmem
   obtain ⟨w₀, hw₀, hch₀⟩ := hp.commit_chosen
   have hcl := hp.commit_le
-  have hms' : s'.msgs = s.msgs ++ [] := by rw [hms, List.append_nil]
+  have hok : ∀ v n' q, (Msg.prepareOk v n' q : Msg Cmd) ∈ [Msg.prepareOk (s.procs p).viewNum n p.val] →
+      q = p.val ∧ (s.procs p).viewNum ≤ v := by
+    intro v n' q hm
+    simp only [List.mem_singleton, Msg.prepareOk.injEq] at hm
+    exact ⟨hm.2.2, Nat.le_of_eq hm.1.symm⟩
   rcases hcase with ⟨hn, hlen, hps⟩ | ⟨hvc, hlen, hps⟩
   · -- Case 1: a normal replica appends what follows its op-number.
     obtain ⟨hself, hother⟩ := procs_of_update hps
@@ -771,10 +780,10 @@ theorem step_acceptNewState (h : Inv s VL) (hstep : acceptNewState p s s') :
       obtain ⟨t, rfl⟩ := hlogR
       rw [hl, List.drop_left]
     obtain ⟨L, hsl, hL⟩ := hp.start_log
-    have hf : Frame s s' VL VL p [] :=
-      frame_same hself hother hms'
+    have hf : Frame s s' VL VL p [.prepareOk (s.procs p).viewNum n p.val] :=
+      frame_same hself hother hms
         ⟨Nat.le_refl _, Nat.le_refl _, fun _ => List.prefix_append _ _, Nat.le_max_left _ _⟩
-        (by simp) (by simp) (by simp)
+        hok (by simp) (by simp)
     have hfacts : ProcFacts s' VL p := by
       refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [hself]
       · exact hp.not_recovering
@@ -812,7 +821,17 @@ theorem step_acceptNewState (h : Inv s VL) (hstep : acceptNewState p s s') :
         rcases hf.started_cases hs' with hs' | ⟨_, _, hsv⟩
         · exact hp.leader_started w' hs' hpw
         · simp at hsv
-    exact ⟨VL, p, _, hf, inv_of_frame hf h hfacts (by simp) (nodup_same hf h (by simp))⟩
+    refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h (by simp))⟩
+    intro m hm
+    rw [mem_single_msg hm]
+    refine ⟨p, rfl, hf.started hs, hRn ▸ hR.length_le, ?_, ?_⟩
+    · rw [hself]
+      show (s.procs p).viewNum ≤ (s.procs p).lastNormalView
+      omega
+    · rw [hself]
+      intro _
+      show n ≤ ((s.procs p).log ++ l).length
+      simp [hnewlog, hRn]
   · -- Case 2: a replica waiting after a later view replaces what follows its commit-number.
     obtain ⟨hself, hother⟩ := procs_of_update hps
     have hlt : (s.procs p).lastNormalView < (s.procs p).viewNum := by
@@ -834,11 +853,11 @@ theorem step_acceptNewState (h : Inv s VL) (hstep : acceptNewState p s s') :
     have hnewlog : (s.procs p).log.take (s.procs p).commitNum ++ l = R := by
       obtain ⟨t, ht⟩ := hcR
       rw [hl, ← ht, List.drop_left' hclen]
-    have hf : Frame s s' VL VL p [] :=
-      frame_same hself hother hms'
+    have hf : Frame s s' VL VL p [.prepareOk (s.procs p).viewNum n p.val] :=
+      frame_same hself hother hms
         ⟨Nat.le_refl _, by show _ ≤ (s.procs p).viewNum; omega,
           fun e => absurd e (by show ¬ (s.procs p).viewNum = _; omega), Nat.le_max_left _ _⟩
-        (by simp) (by simp) (by simp)
+        hok (by simp) (by simp)
     have hfacts : ProcFacts s' VL p := by
       refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> rw [hself]
       · show Status.normal ≠ .recovering
@@ -876,15 +895,24 @@ theorem step_acceptNewState (h : Inv s VL) (hstep : acceptNewState p s s') :
         · have := hp.leader_started w' hs' hpw
           omega
         · simp at hsv
-    exact ⟨VL, p, _, hf, inv_of_frame hf h hfacts (by simp) (nodup_same hf h (by simp))⟩
+    refine ⟨VL, _, hf, inv_of_frame hf h hfacts ?_ (nodup_same hf h (by simp))⟩
+    intro m hm
+    rw [mem_single_msg hm]
+    refine ⟨p, rfl, hf.started hs, hRn ▸ hR.length_le, ?_, ?_⟩
+    · rw [hself]
+      exact Nat.le_refl (s.procs p).viewNum
+    · rw [hself]
+      intro _
+      show n ≤ ((s.procs p).log.take (s.procs p).commitNum ++ l).length
+      simp [hnewlog, hRn]
 
 end steps
 
 /-! ## The invariant is inductive -/
 
 theorem inv_step {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c}
-    (h : Inv s VL) (hstep : Step p s s') : StepInv s s' VL := by
-  rcases hstep with hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs
+    (h : Inv s VL) (hstep : Step p s s') : StepInv s s' VL p := by
+  rcases hstep with hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs | hs
   · exact step_clientRequest h hs
   · exact step_sendCommit h hs
   · exact step_commitOps h hs
@@ -900,9 +928,31 @@ theorem inv_step {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c}
   · exact step_requestState h hs
   · exact step_answerGetState h hs
   · exact step_acceptNewState h hs
-  · obtain ⟨_, _, _, hmem, _⟩ := hs
-    exact (h.msg_inv _ hmem).elim
-  · exact absurd hs.1 (h.not_recovering p)
+
+/-- A chosen prefix stays chosen when cut shorter. -/
+theorem chosen_le {s : Sys c Cmd} {VL : Nat → List Cmd} {w k k' : Nat}
+    (hch : Chosen s VL w k) (hk : k' ≤ k) : Chosen s VL w k' := by
+  rcases hch with rfl | ⟨hs, hkl, hacks⟩
+  · exact Or.inl (Nat.le_zero.mp hk)
+  · rcases Nat.eq_zero_or_pos k' with h0 | _
+    · exact Or.inl h0
+    · refine Or.inr ⟨hs, Nat.le_trans hk hkl, Nat.le_trans hacks (VsrTla.card_mono ?_)⟩
+      intro x hx
+      obtain ⟨n, hm, hkn, hne⟩ := mem_ackers.mp hx
+      exact mem_ackers.mpr ⟨n, hm, Nat.le_trans hk hkn, hne⟩
+
+/-- §8 (correction): a restart from disk changes nothing, so it keeps the invariant. -/
+theorem inv_restart {s s' : Sys c Cmd} {VL : Nat → List Cmd} {p : Replica c}
+    (h : Inv s VL) (hstep : restart p s s') : Inv s' VL := by
+  obtain ⟨_, hps, hms⟩ := hstep
+  have : s' = s := by
+    cases s
+    cases s'
+    simp only at hps hms
+    subst hps hms
+    rfl
+  subst this
+  exact h
 
 theorem inv_init {s : Sys c Cmd} (h : Init s) : Inv s (fun _ => []) := by
   obtain ⟨hm, hp⟩ := h

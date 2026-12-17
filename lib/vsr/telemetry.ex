@@ -23,7 +23,7 @@ defmodule Vsr.Telemetry do
 
   ### View Changes (`:vsr, :view_change, ...`)
   - `[:vsr, :view_change, :start]` - View change initiated
-  - `[:vsr, :view_change, :vote_received]` - StartViewChangeAck received
+  - `[:vsr, :view_change, :vote_received]` - START-VIEW-CHANGE counted
   - `[:vsr, :view_change, :do_view_change, :sent]` - DoViewChange sent to new primary
   - `[:vsr, :view_change, :do_view_change, :received]` - DoViewChange received by primary
   - `[:vsr, :view_change, :complete]` - StartView processed, view established
@@ -46,8 +46,8 @@ defmodule Vsr.Telemetry do
   - `[:vsr, :replication, :quorum_reached]` - Quorum achieved for operation
 
   ### Timers (`:vsr, :timer, ...`)
-  - `[:vsr, :timer, :heartbeat_sent]` - Heartbeat broadcast
-  - `[:vsr, :timer, :heartbeat_received]` - Heartbeat processed
+  - `[:vsr, :timer, :heartbeat_sent]` - COMMIT sent as the heartbeat
+  - `[:vsr, :timer, :heartbeat_received]` - COMMIT of the current view received
   - `[:vsr, :timer, :primary_timeout]` - Primary inactivity timeout fired
 
   ## Metadata

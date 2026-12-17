@@ -121,38 +121,28 @@ defmodule Vsr.ListKv do
   Reads a value from the key-value store.
   """
   def read(server, key) do
-    GenServer.call(server, {:client_request, {:read, key}})
+    request(server, {:read, key})
   end
 
   @doc """
   Writes a value to the key-value store.
   """
   def write(server, key, value) do
-    GenServer.call(server, {:client_request, {:write, key, value}})
+    request(server, {:write, key, value})
   end
 
   @doc """
   Deletes a key from the key-value store.
   """
   def delete(server, key) do
-    GenServer.call(server, {:client_request, {:delete, key}})
+    request(server, {:delete, key})
   end
 
   @doc """
   Compare-and-swap operation on the key-value store.
   """
   def cas(server, key, old_value, new_value) do
-    GenServer.call(server, {:client_request, {:cas, key, old_value, new_value}})
-  end
-
-  # VsrServer handle_call - required to handle client_request messages
-  def handle_call({:client_request, operation}, from, state) do
-    {:noreply, state, {:client_request, from, operation}}
-  end
-
-  # Support new client deduplication format with client_id and request_id
-  def handle_call({:client_request, client_info, operation}, from, state) do
-    {:noreply, state, {:client_request, Map.put(client_info, :reply_to, from), operation}}
+    request(server, {:cas, key, old_value, new_value})
   end
 
   def handle_call(:get_data, _from, state) do
@@ -168,18 +158,28 @@ defmodule Vsr.ListKv do
     %{state | data: new_data}
   end
 
-  # VsrServer send_reply callback for client deduplication
-  def send_reply(client_info, reply, _vsr_state) when is_map(client_info) do
-    # For client deduplication, extract reply_to from client_info
-    case Map.get(client_info, :reply_to) do
-      # No reply needed
-      nil -> :ok
-      reply_to -> GenServer.reply(reply_to, reply)
-    end
+  @doc """
+  Runs `operation` through a fresh `Vsr.Client` that knows the configuration
+  and current view of `replica`, and returns its result.
+  """
+  def request(replica, operation) do
+    vsr = VsrServer.dump(replica)
+
+    {:ok, client} =
+      Vsr.Client.start(
+        replicas: [vsr.node_id | MapSet.to_list(vsr.replicas)],
+        view: vsr.view_number,
+        send: &send_request(&1, &2, vsr.node_id, replica)
+      )
+
+    result = Vsr.Client.request(client, operation)
+    Vsr.Client.stop(client)
+    result
   end
 
-  # Handle old-style direct GenServer.from tuple
-  def send_reply(from_tuple, reply, _vsr_state) when is_tuple(from_tuple) do
-    GenServer.reply(from_tuple, reply)
-  end
+  # `replica` need not be registered under its node id.
+  defp send_request(node_id, request, node_id, replica), do: VsrServer.vsr_send(replica, request)
+
+  defp send_request(node_id, request, _, _replica),
+    do: Vsr.Client.send_to_process(node_id, request)
 end

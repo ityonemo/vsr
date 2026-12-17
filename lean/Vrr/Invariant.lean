@@ -52,7 +52,7 @@ def MsgInv (s : Sys c Cmd) (VL : Nat → List Cmd) : Msg Cmd → Prop
     ∃ p : Replica c, p.val = q ∧ Started s v ∧ n ≤ (VL v).length ∧
       v ≤ (s.procs p).lastNormalView ∧
       ((s.procs p).lastNormalView = v → n ≤ (s.procs p).log.length)
-  | .commit v k => ∃ w ≤ v, Chosen s VL w k
+  | .commit v k => Started s v ∧ ∃ w ≤ v, Chosen s VL w k
   | .startViewChange _ _ => True
   | .doViewChange v L lnv k q =>
     ∃ p : Replica c, p.val = q ∧ lnv < v ∧ v ≤ (s.procs p).viewNum ∧
@@ -95,8 +95,9 @@ structure Inv (s : Sys c Cmd) (VL : Nat → List Cmd) : Prop where
   no_dvc : ∀ p, (s.procs p).status = .viewChange → (s.procs p).dvcSent = false →
     ∀ L lnv k, Msg.doViewChange (s.procs p).viewNum L lnv k p.val ∉ s.msgs
   own_dvc : ∀ p, (s.procs p).status = .viewChange → (s.procs p).dvcSent = true →
-    Msg.doViewChange (s.procs p).viewNum (s.procs p).log (s.procs p).lastNormalView
-      (s.procs p).commitNum p.val ∈ s.msgs
+    ∃ k ≥ (s.procs p).commitNum,
+      Msg.doViewChange (s.procs p).viewNum (s.procs p).log (s.procs p).lastNormalView k p.val ∈
+        s.msgs
   leader_started : ∀ p w, Started s w → primary c w = p → w ≤ (s.procs p).lastNormalView
   started_nodup : ∀ v, Started s v → (VL v).Nodup
   msg_inv : ∀ m ∈ s.msgs, MsgInv s VL m

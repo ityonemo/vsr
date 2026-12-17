@@ -12,13 +12,15 @@ defmodule Vsr.Laws.Client do
     * a re-send of its previous request, with the same request number, as a
       client does when it gets no timely reply (only after a first request)
 
-  It records every reply it receives as `{request_number, reply}`, which the
-  laws compare against the committed log.
+  It sends REQUEST to `:r0`, the primary of view 0, and records the result of
+  every REPLY it receives as `{request_number, operation, result}`, which the laws
+  compare against the committed log.
   """
 
   use Lynx.Client
 
   alias Vsr.LawKv
+  alias Vsr.Message.Request
 
   def init(servers, target) do
     Enum.each(servers, fn {_name, pid} -> :ok = LawKv.install_peers(pid, servers) end)
@@ -48,7 +50,13 @@ defmodule Vsr.Laws.Client do
   defp resend(client), do: send_request(client)
 
   defp send_request(client) do
-    reply = LawKv.request(client.server, self(), client.request_number, client.last)
-    %{client | replies: [{client.request_number, reply} | client.replies]}
+    request = %Request{
+      operation: client.last,
+      client_id: self(),
+      request_number: client.request_number
+    }
+
+    reply = LawKv.request(client.server, request)
+    %{client | replies: [{client.request_number, client.last, reply.result} | client.replies]}
   end
 end

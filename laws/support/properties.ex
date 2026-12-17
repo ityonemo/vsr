@@ -66,20 +66,20 @@ defmodule Vsr.Laws.Properties do
 
   @doc """
   Replays log entries through the sequential specification, returning the
-  final data and each entry's result, keyed by `{client_id, request_id}`.
+  final data and each entry's operation and result, keyed by
+  `{client_id, request_number}`.
   """
   def replay(entries) do
     Enum.reduce(entries, {%{}, %{}}, fn entry, {data, results} ->
       {data, result} = LawKv.apply_operation(data, entry.operation)
-      {data, Map.put(results, request_key(entry), result)}
+      {data, Map.put(results, request_key(entry), {entry.operation, result})}
     end)
   end
 
-  defp request_key(%{sender_id: %{client_id: client_id, request_id: request_id}}),
-    do: {client_id, request_id}
+  defp request_key(entry), do: {entry.client_id, entry.request_number}
 
   @doc """
-  S5 (at-most-once execution): no request `(client_id, request_id)` appears
+  S5 (at-most-once execution): no request `(client_id, request_number)` appears
   twice in the committed prefix.
   """
   def at_most_once?(replica) do
@@ -90,14 +90,15 @@ defmodule Vsr.Laws.Properties do
   @doc """
   S7 (linearizability), for a history ordered by one replica's committed log:
   every reply a client received is the result its request has at its position
-  in that order.
+  in that order, and the request there is the operation the client sent with
+  that request number.
   """
   def replies_match?(replica, clients) do
     {_data, results} = replay(committed(replica))
 
     Enum.all?(clients, fn %{pid: client_id, state: client} ->
-      Enum.all?(client.replies, fn {request_id, reply} ->
-        Map.fetch(results, {client_id, request_id}) == {:ok, reply}
+      Enum.all?(client.replies, fn {request_number, operation, reply} ->
+        Map.fetch(results, {client_id, request_number}) == {:ok, {operation, reply}}
       end)
     end)
   end
