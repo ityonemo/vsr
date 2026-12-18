@@ -111,11 +111,25 @@ theorem durable_total (v : Term) : Total («durable_state/1» v) := by
     Returns_error, Erlang.elixir_erl_pass.«no_parens_remote/2»])
   all_goals simp
 
+theorem update_other_base {entries : List (Term × Term)} {L : List Term} {O : Int} {C : Term}
+    {s : String} (y : Term) (base : Base (.map entries) L O C) (other : s ∉ tracked := by decide) :
+    Returns (Base · L O C) (Erlang.maps.«update/3» (.atom s) y (.map entries)) := by
+  rcases update_cases (.atom s) y entries with updated | ⟨e, raised, ne⟩
+  · rw [updated, Returns_ok]; exact base.put other
+  · rw [raised, Returns_error]; exact ne
+
 open Elixir.Vsr.Replica in
 theorem emit_persist_base {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) :
     Returns (Base · L O C) («emit_persist/1» v) := by
+  obtain ⟨entries, rfl⟩ := base.map
   unfold «emit_persist/1»
-  exact Returns.bind (durable_total v) fun durable _ => emit_base base _
+  dsimp only
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+  refine Returns.bind (update_other_base _ base) fun v' base' => ?_
+  refine Returns.bind (durable_total _) fun _ _ => ?_
+  refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
+    fun _ => ?_
+  exact emit_base base' _
 
 open Elixir.Vsr.Replica in
 theorem send_to_base {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) (node message : Term) :
@@ -145,13 +159,6 @@ theorem reset_timer_base (d : Dispatcher) {v : Term} {L : List Term} {O : Int} {
   split <;> exact emit_base base _
 
 /-! ### Struct updates -/
-
-theorem update_other_base {entries : List (Term × Term)} {L : List Term} {O : Int} {C : Term}
-    {s : String} (y : Term) (base : Base (.map entries) L O C) (other : s ∉ tracked := by decide) :
-    Returns (Base · L O C) (Erlang.maps.«update/3» (.atom s) y (.map entries)) := by
-  rcases update_cases (.atom s) y entries with updated | ⟨e, raised, ne⟩
-  · rw [updated, Returns_ok]; exact base.put other
-  · rw [raised, Returns_error]; exact ne
 
 theorem update_votes_base {entries : List (Term × Term)} {L : List Term} {O : Int} {C : Term}
     (S : List Term) (base : Base (.map entries) L O C) :

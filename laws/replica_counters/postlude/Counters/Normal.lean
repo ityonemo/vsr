@@ -67,6 +67,23 @@ theorem append_list (L : List Term) (x : Term) :
   | nil => rfl
   | cons y ys ih => simp only [List.foldr_cons, List.cons_append, ih]
 
+theorem concat_total (a b : Term) : Total (Erlang.erlang.«++/2» a b) := by
+  induction a with
+  | nil => simp [Erlang.erlang.«++/2»]
+  | cons head tail _ ih =>
+    unfold Erlang.erlang.«++/2»
+    exact Returns.bind ih fun _ _ => by simp
+  | _ => simp [Erlang.erlang.«++/2»]
+
+open Elixir.Vsr.Replica in
+theorem pending_append_total (w e : Term) : Total («pending_append/2» w e) := by
+  unfold «pending_append/2»
+  split
+  · simp
+  · exact Returns.bind (concat_total _ _) fun _ _ => by simp
+  · exact Returns.bind (concat_total _ _) fun _ _ => by simp
+  · simp
+
 open Elixir.Vsr.Replica in
 theorem append_log_entry_base {v : Term} {L : List Term} {O : Int} {C : Term}
     (base : Base v L O C) {entry : Term} {k : Int} (opn : Bound "op_number" entry (.integer k)) :
@@ -79,11 +96,13 @@ theorem append_log_entry_base {v : Term} {L : List Term} {O : Int} {C : Term}
   simp only [Except.ok_bind]
   refine Returns.bind (record_request_map T entry) fun t mapped => ?_
   obtain ⟨T', rfl⟩ := mapped
+  read
+  refine Returns.bind (pending_append_total _ _) fun _ _ => ?_
   simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  refine Returns.bind (Q := (Base · (L ++ [entry]) k C)) ?_ fun _ base => emit_base base _
   upd update_log_base (L ++ [entry]) base
   upd update_op_base k base
-  exact update_table_base T' base
+  upd update_table_base T' base
+  exact update_other_base _ base
 
 theorem apply_commit_after_append (depth : Nat) {v e : Term} {L : List Term} {O C : Int}
     (base : Base v (L ++ [e]) (O + 1) (.integer C)) (good : Good L O C) (n : Term) :

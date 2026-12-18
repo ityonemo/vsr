@@ -83,8 +83,11 @@ defmodule Vsr.DurableKv do
 
   def set_state(state, data), do: %{state | data: data}
 
-  def persist_state(durable_state, state) do
-    :ets.insert(state.table, {:durable, durable_state})
+  # One insert of both objects, which ETS makes atomic.
+  def persist({table, entries}, durable_state, log_write, _state) do
+    new_entries = write_log(entries, log_write)
+    :ets.insert(table, [{:durable, durable_state}, {:log, new_entries}])
+    {table, new_entries}
   end
 
   def load_state(state) do
@@ -93,8 +96,6 @@ defmodule Vsr.DurableKv do
       [] -> nil
     end
   end
-
-  def log_append({table, entries}, entry), do: store_log(table, entries ++ [entry])
 
   def log_fetch({_table, entries}, op_number) do
     case Enum.find(entries, &(&1.op_number == op_number)) do
@@ -111,9 +112,11 @@ defmodule Vsr.DurableKv do
 
   def log_length({_table, entries}), do: length(entries)
 
-  def log_replace({table, _entries}, entries), do: store_log(table, entries)
-
   def log_clear({table, _entries}), do: store_log(table, [])
+
+  defp write_log(entries, nil), do: entries
+  defp write_log(entries, {:append, appended}), do: entries ++ appended
+  defp write_log(_entries, {:replace, replacement}), do: replacement
 
   defp store_log(table, entries) do
     :ets.insert(table, {:log, entries})

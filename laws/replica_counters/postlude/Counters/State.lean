@@ -56,7 +56,9 @@ theorem replace_log_base {v : Term} {L : List Term} {O : Int} {C : Term} (base :
   obtain ⟨entries, rfl⟩ := base.map
   unfold «replace_log/2»
   simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  exact Returns.bind (update_log_base L' base) fun _ base => emit_base base _
+  refine Returns.bind (update_log_base L' base) fun _ base => ?_
+  obtain ⟨_, rfl⟩ := base.map
+  exact update_other_base _ base
 
 open Elixir.Vsr.Replica in
 theorem install_new_state_weak (depth : Nat) {v : Term} {L : List Term} {O C : Int}

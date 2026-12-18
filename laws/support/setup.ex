@@ -36,13 +36,11 @@ defmodule Vsr.Laws.Setup do
       dynamic &Vsr.LawKv.send_reply/3
       dynamic &Vsr.LawKv.get_state/1
       dynamic &Vsr.LawKv.set_state/2
-      dynamic &Vsr.LawKv.log_append/2
       dynamic &Vsr.LawKv.log_fetch/2
       dynamic &Vsr.LawKv.log_get_all/1
       dynamic &Vsr.LawKv.log_get_from/2
       dynamic &Vsr.LawKv.log_length/1
-      dynamic &Vsr.LawKv.log_replace/2
-      dynamic &Vsr.LawKv.persist_state/2
+      dynamic &Vsr.LawKv.persist/4
       dynamic &Vsr.LawKv.load_state/1
 
       Vsr.Laws.Setup.cutoffs()

@@ -144,12 +144,7 @@ defmodule MaelstromKv do
     cluster_size = length(node_ids)
     VsrServer.set_cluster(self(), node_id, other_replicas, cluster_size)
 
-    # Open or create DETS table
-    table_name = String.to_atom("maelstrom_log_#{node_id}")
-    dets_file = Path.join(state.dets_root, "#{node_id}.dets")
-    {:ok, log} = :dets.open_file(table_name, file: String.to_charlist(dets_file))
-
-    # Open or create the DETS table for the durable replica state (§8)
+    # Open or create the DETS table for the durable state and the log (§8)
     state_table_name = String.to_atom("maelstrom_state_#{node_id}")
     state_file = Path.join(state.dets_root, "#{node_id}_state.dets")
 
@@ -157,7 +152,7 @@ defmodule MaelstromKv do
       :dets.open_file(state_table_name, file: String.to_charlist(state_file))
 
     # The log is set after the state table, so that VsrServer can restore from it
-    VsrServer.set_log(self(), log)
+    VsrServer.set_log(self(), {state_table, disk_entries(state_table)})
 
     {:reply, :ok, %{state | state_table: state_table}}
   end
@@ -271,72 +266,59 @@ defmodule MaelstromKv do
 
   def set_state(state, data), do: %{state | data: data}
 
-  # Required log callback implementations for DETS storage
-  # Durable replica state (SPECIFICATION.md §8). Without a state table (a node
-  # set up directly, not through an init message) nothing is durable.
-  def persist_state(_durable_state, %{state_table: nil}), do: :ok
+  # Stable storage (SPECIFICATION.md §8). The durable state and the log are
+  # one DETS object, `{:disk, durable_state, entries}`, so that each write of
+  # them is one insert: a crash leaves the old object or the new one. The log
+  # term is `{table, entries}`, the entries cached in memory. Without a
+  # table (a node set up directly, not through an init message) nothing is
+  # durable.
+  def persist(nil, _durable_state, _log_write, _state), do: nil
 
-  def persist_state(durable_state, %{state_table: state_table}) do
-    case :dets.lookup(state_table, :durable) do
-      [{:durable, ^durable_state}] ->
-        :ok
-
-      _ ->
-        :ok = :dets.insert(state_table, {:durable, durable_state})
-        :ok = :dets.sync(state_table)
-    end
+  def persist({table, entries}, durable_state, log_write, _state) do
+    new_entries = write_log(entries, log_write)
+    :ok = :dets.insert(table, {:disk, durable_state, new_entries})
+    :ok = :dets.sync(table)
+    {table, new_entries}
   end
 
   def load_state(%{state_table: nil}), do: nil
 
   def load_state(%{state_table: state_table}) do
-    case :dets.lookup(state_table, :durable) do
-      [{:durable, durable_state}] -> durable_state
+    case :dets.lookup(state_table, :disk) do
+      [{:disk, durable_state, _entries}] -> durable_state
       [] -> nil
     end
   end
 
-  def log_append(log, entry) do
-    table_name = log
-    :ok = :dets.insert(table_name, {entry.op_number, entry})
-    :ok = :dets.sync(table_name)
-    log
-  end
-
-  def log_fetch(log, op_number) do
-    case :dets.lookup(log, op_number) do
-      [{^op_number, entry}] -> {:ok, entry}
-      [] -> {:error, :not_found}
+  def log_fetch({_table, entries}, op_number) do
+    case Enum.find(entries, &(&1.op_number == op_number)) do
+      nil -> {:error, :not_found}
+      entry -> {:ok, entry}
     end
   end
 
-  def log_get_all(log) do
-    :dets.select(log, [{{:"$1", :"$2"}, [], [:"$2"]}])
+  def log_get_all({_table, entries}), do: entries
+
+  def log_get_from({_table, entries}, op_number),
+    do: Enum.filter(entries, &(&1.op_number >= op_number))
+
+  def log_length({_table, entries}), do: length(entries)
+
+  def log_clear({table, _entries}) do
+    :ok = :dets.delete_all_objects(table)
+    :ok = :dets.sync(table)
+    {table, []}
   end
 
-  def log_get_from(log, op_number) do
-    :dets.select(log, [
-      {{:"$1", :"$2"}, [{:>=, {:map_get, :op_number, :"$2"}, op_number}], [:"$2"]}
-    ])
-  end
+  defp write_log(entries, nil), do: entries
+  defp write_log(entries, {:append, appended}), do: entries ++ appended
+  defp write_log(_entries, {:replace, replacement}), do: replacement
 
-  def log_length(log), do: :dets.info(log, :size)
-
-  def log_replace(log, entries) do
-    Logger.debug("Replacing log entries: #{inspect(entries)}")
-
-    Enum.each(entries, fn entry ->
-      :ok = :dets.insert(log, {entry.op_number, entry})
-    end)
-
-    :ok = :dets.sync(log)
-    log
-  end
-
-  def log_clear(log) do
-    :ok = :dets.delete_all_objects(log)
-    :ok = :dets.sync(log)
-    log
+  defp disk_entries(table) do
+    case :dets.lookup(table, :disk) do
+      [{:disk, _durable_state, entries}] -> entries
+      [] -> []
+    end
   end
 
   ## ROUTER

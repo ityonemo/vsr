@@ -84,9 +84,10 @@ defmodule Vsr.ListKv do
 
   # Log callback implementations - required by VsrServer
 
-  def log_append(log, entry) do
-    log ++ [entry]
-  end
+  # Nothing is durable: a replica that restarts starts over.
+  def persist(log, _durable_state, nil, _state), do: log
+  def persist(log, _durable_state, {:append, entries}, _state), do: log ++ entries
+  def persist(_log, _durable_state, {:replace, entries}, _state), do: entries
 
   def log_fetch(log, op_number) do
     case Enum.find(log, fn entry -> entry.op_number == op_number end) do
@@ -105,10 +106,6 @@ defmodule Vsr.ListKv do
 
   def log_length(log) do
     length(log)
-  end
-
-  def log_replace(_log, entries) do
-    entries
   end
 
   def log_clear(_log) do

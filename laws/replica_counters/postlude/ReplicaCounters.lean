@@ -219,12 +219,35 @@ theorem Inv_set_effects {entries : List (Term × Term)} (l : List Term)
   rw [Term.getMapKeys_mapPut]
   simp
 
+theorem Inv_put_log_write {entries : List (Term × Term)} (y : Term) (holds : Inv (.map entries)) :
+    Inv (.map (Term.mapPut (.atom "log_write") y entries)) := by
+  obtain ⟨l, effects⟩ := holds.2
+  refine ⟨Counters_mapPut holds.1 (by decide) (by decide) (by decide) (by decide), l, ?_⟩
+  rw [Term.getMapKeys_mapPut]
+  simpa using effects
+
+theorem update_log_write_inv {entries : List (Term × Term)} (y : Term) (holds : Inv (.map entries)) :
+    Returns Inv (Erlang.maps.«update/3» (.atom "log_write") y (.map entries)) := by
+  simp only [Erlang.maps.«update/3»]
+  split
+  · rw [Returns_ok]; exact Inv_put_log_write y holds
+  · simp
+
+/-- Reading a field returns or raises. -/
+macro "read_any" : tactic =>
+  `(tactic| refine Returns.bind (Q := fun _ => True)
+      (by repeat' (first | (simp_all [Erlang.elixir_erl_pass.«no_parens_remote/2»]; done) | split)) fun _ _ => ?_)
+
 open Elixir.Vsr.Replica in
 theorem emit_persist_inv {v : Term} (holds : Inv v) : Returns Inv («emit_persist/1» v) := by
   obtain ⟨entries, rfl⟩ := Inv_map holds
   unfold «emit_persist/1»
+  dsimp only
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+  refine Returns.bind (update_log_write_inv _ holds) fun v' inv' => ?_
   refine Returns.bind (durable_returns entries) fun durable _ => ?_
-  obtain ⟨v', emitted, inv⟩ := emit_inv (Term.tuple #[Term.atom "persist", durable]) holds
+  read_any
+  obtain ⟨v'', emitted, inv⟩ := emit_inv _ inv'
   rw [emitted, Returns_ok]; exact inv
 
 theorem reverse_returns (d : Dispatcher) (l : List Term) :
@@ -241,7 +264,8 @@ theorem reverse_returns (d : Dispatcher) (l : List Term) :
 
 /-- The step's own entry: a replica whose effects are empty. -/
 theorem Inv_of_step_entry {r : Term} (holds : Counters r)
-    (matched : Term.getMapKeys [.atom "__struct__", .atom "effects"] r = [.atom "Elixir.Vsr.Replica", .nil]) :
+    (matched : Term.getMapKeys [.atom "__struct__", .atom "effects", .atom "log_write"] r =
+      [.atom "Elixir.Vsr.Replica", .nil, .atom "nil"]) :
     Inv r := by
   obtain ⟨entries, rfl, -, found⟩ := Term.getMapKeys_eq_cons matched
   refine ⟨holds, [], ?_⟩
@@ -262,9 +286,16 @@ theorem step_grn (d : Dispatcher) {r : Term} (client : Term) (holds : Counters r
     refine Returns.bind (get_request_number_inv client inv) fun stepped inv => ?_
     obtain ⟨entries', rfl⟩ := Inv_map inv
     refine Returns.bind (durable_returns entries') fun durable' _ => ?_
-    refine Returns.bind (Q := Inv) ?_ fun persisted pinv => ?_
-    · simp only [Erlang.erlang.«==/2», Except.ok_bind]
+    refine Returns.bind (Q := fun _ => True) ?_ fun _ _ => ?_
+    · rw [Except.andAlso_eq]
+      refine Returns.bind (Q := fun _ => True) (by simp [Erlang.erlang.«==/2»]) fun _ _ => ?_
       split
+      · read_any
+        simp [Erlang.erlang.«==/2»]
+      · simp
+      · simp
+    refine Returns.bind (Q := Inv) ?_ fun persisted pinv => ?_
+    · split
       all_goals first
         | exact emit_persist_inv inv
         | (simp only [Except.pure_eq_ok, Returns_ok]; exact inv)

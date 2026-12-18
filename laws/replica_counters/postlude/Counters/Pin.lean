@@ -44,23 +44,38 @@ theorem emit_basepin {v : Term} {L : List Term} {O : Int} {C : Term} {k : String
   (emit_base holds.1 m).and (emit_pin holds.1 holds.2 other m)
 
 open Elixir.Vsr.Replica in
+theorem emit_persist_basepin {v : Term} {L : List Term} {O : Int} {C : Term} {k : String} {x : Term}
+    (holds : BasePin L O C k x v) (other : k ≠ "effects") (other' : k ≠ "log_write" := by decide) :
+    Returns (BasePin L O C k x) («emit_persist/1» v) := by
+  obtain ⟨entries, rfl⟩ := holds.1.map
+  unfold «emit_persist/1»
+  dsimp only
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+  refine Returns.bind (Q := BasePin L O C k x)
+    ((update_other_base _ holds.1).and (bound_update holds.2 (Ne.symm other'))) fun _ holds' => ?_
+  refine Returns.bind (durable_total _) fun _ _ => ?_
+  refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
+    fun _ => ?_
+  exact emit_basepin holds' other _
+
+open Elixir.Vsr.Replica in
 theorem send_to_basepin {v : Term} {L : List Term} {O : Int} {C : Term} {k : String} {x : Term}
-    (holds : BasePin L O C k x v) (other : k ≠ "effects") (node message : Term) :
+    (holds : BasePin L O C k x v) (other : k ≠ "effects") (node message : Term)
+    (other' : k ≠ "log_write" := by decide) :
     Returns (BasePin L O C k x) («send_to/3» v node message) := by
-  unfold «send_to/3» «emit_persist/1»
-  refine Returns.bind (Returns.bind (durable_total v) fun _ _ => emit_basepin holds other _)
-    fun _ holds' => emit_basepin holds' other _
+  unfold «send_to/3»
+  exact Returns.bind (emit_persist_basepin holds other other') fun _ holds' => emit_basepin holds' other _
 
 open Elixir.Vsr.Replica in
 theorem broadcast_basepin (depth : Nat) {v : Term} {L : List Term} {O : Int} {C : Term} {k : String} {x : Term}
-    (holds : BasePin L O C k x v) (other : k ≠ "effects") (message : Term) :
+    (holds : BasePin L O C k x v) (other : k ≠ "effects") (message : Term)
+    (other' : k ≠ "log_write" := by decide) :
     Returns (BasePin L O C k x) («broadcast/2» (Dispatcher.ofTable Erlang.program.fun_table depth) v message) := by
   obtain ⟨R, M, replicas, set⟩ := holds.1.replicas
   obtain ⟨keys, keys_eq⟩ := mapset_to_list (Dispatcher.ofTable Erlang.program.fun_table depth) set
   unfold «broadcast/2»
   simp only [replicas, Except.pure_eq_ok, Except.ok_bind, keys_eq]
-  unfold «emit_persist/1»
-  refine Returns.bind (Returns.bind (durable_total v) fun _ _ => emit_basepin holds other _) fun v' holds' => ?_
+  refine Returns.bind (emit_persist_basepin holds other other') fun v' holds' => ?_
   refine reduce_list _ (BasePin L O C k x) _ (fun y a held => ?_) keys v' holds'
   simp only [Erlang.program.«Elixir.Vsr.Replica:-broadcast/2-fun-0-/2».pure]
   exact emit_basepin held other _
@@ -141,7 +156,7 @@ theorem enter_view_empties (d : Dispatcher) {v : Term} {L : List Term} {O : Int}
 open Elixir.Vsr.Replica in
 theorem maybe_send_do_view_change_basepin (d : Dispatcher) {v : Term} {L : List Term} {O : Int} {C : Term}
     {k : String} {x : Term} (holds : BasePin L O C k x v) (effects : k ≠ "effects")
-    (sent : "do_view_change_sent" ≠ k) :
+    (sent : "do_view_change_sent" ≠ k) (log_write : k ≠ "log_write" := by decide) :
     Returns (BasePin L O C k x) («maybe_send_do_view_change/1» d v) := by
   obtain ⟨base, pinned⟩ := holds
   obtain ⟨entries, rfl⟩ := base.map
@@ -161,7 +176,7 @@ theorem maybe_send_do_view_change_basepin (d : Dispatcher) {v : Term} {L : List 
     rcases update_cases (.atom "do_view_change_sent") (.atom "true") entries with updated | ⟨e, raised, ne⟩
     · simp only [updated, Except.ok_bind]
       read; read; read; read; read; read
-      exact send_to_basepin ⟨base.put (s := "do_view_change_sent"), pinned.put sent⟩ effects _ _
+      exact send_to_basepin ⟨base.put (s := "do_view_change_sent"), pinned.put sent⟩ effects _ _ log_write
     · simp [raised, ne]
   · simp
 

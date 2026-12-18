@@ -19,10 +19,9 @@ defmodule Vsr.LawKv do
 
     * `:law_outbox` — the messages sent during the current callback, as
       `{to, message}`, which `send_vsr/3` records
-    * `:law_disk` — the state last written with `persist_state/2`, which
-      `load_state/1` reads back after a restart
-    * `:law_log` — the log, durable by substitution, which `init/1` starts
-      from after a restart
+    * `:law_disk` — what `persist/4` last wrote, the durable state and the
+      log together, as `{durable_state, log}`: one value, so one write.
+      `load_state/1` and `init/1` read it back after a restart
     * `:law_peers` — the peer map, which is configuration
     * `:law_waiters` — the clients waiting for a REPLY from this replica
 
@@ -91,7 +90,7 @@ defmodule Vsr.LawKv do
 
   def init(_opts) do
     peers = Process.get(:law_peers, %{})
-    {:ok, Process.get(:law_log, []), %__MODULE__{peers: peers}}
+    {:ok, disk_log(Process.get(:law_disk)), %__MODULE__{peers: peers}}
   end
 
   def handle_call({:install_peers, peers}, _from, state) do
@@ -115,9 +114,23 @@ defmodule Vsr.LawKv do
     send(:maps.get(node_id, state.peers), {:"$vsr", message})
   end
 
-  def persist_state(durable, _state), do: Process.put(:law_disk, durable)
+  def persist(log, durable, log_write, _state) do
+    new_log = write_log(log, log_write)
+    Process.put(:law_disk, {durable, new_log})
+    new_log
+  end
 
-  def load_state(_state), do: Process.get(:law_disk)
+  def load_state(_state), do: disk_durable(Process.get(:law_disk))
+
+  defp disk_durable(nil), do: nil
+  defp disk_durable({durable, _log}), do: durable
+
+  defp disk_log(nil), do: []
+  defp disk_log({_durable, log}), do: log
+
+  defp write_log(log, nil), do: log
+  defp write_log(log, {:append, entries}), do: log ++ entries
+  defp write_log(_log, {:replace, entries}), do: entries
 
   def send_reply(client_id, message, _vsr_state) do
     waiters = answer(Process.get(:law_waiters, []), client_id, awaited(message), message)
@@ -146,8 +159,6 @@ defmodule Vsr.LawKv do
   def get_state(state), do: state.data
   def set_state(state, data), do: %{state | data: data}
 
-  def log_append(log, entry), do: log ++ [entry]
-
   def log_fetch([], _op_number), do: {:error, :not_found}
   def log_fetch([%{op_number: op_number} = entry | _], op_number), do: {:ok, entry}
   def log_fetch([_ | rest], op_number), do: log_fetch(rest, op_number)
@@ -161,6 +172,5 @@ defmodule Vsr.LawKv do
 
   def log_get_from([_ | rest], op_number), do: log_get_from(rest, op_number)
   def log_length(log), do: length(log)
-  def log_replace(_log, entries), do: entries
   def log_clear(_log), do: []
 end

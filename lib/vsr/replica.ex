@@ -14,10 +14,10 @@ defmodule Vsr.Replica do
 
   The effects, which must be carried out in the order given:
 
-    * `{:persist, durable_state}` — write the durable state to stable storage
-      (§8). It precedes every message whose content depends on it, and closes
-      every step that changed it.
-    * `{:log_append, entry}`, `{:log_replace, entries}` — make the log durable
+    * `{:persist, durable_state, log_write}` — write the durable state, and
+      the change to the log since the last write (`nil` for none), to stable
+      storage in one atomic write (§8). It precedes every message whose
+      content depends on it, and closes every step that changed either.
     * `{:send, node_id, message}` — send a VSR message to another replica
     * `{:reply, client_id, message}` — send a `Vsr.Message.Reply` or a
       `Vsr.Message.RequestNumber` to a client
@@ -76,9 +76,7 @@ defmodule Vsr.Replica do
           | :primary_inactivity_timeout
 
   @type effect ::
-          {:persist, VsrServer.durable_state()}
-          | {:log_append, LogEntry.t()}
-          | {:log_replace, [LogEntry.t()]}
+          {:persist, VsrServer.durable_state(), VsrServer.log_write()}
           | {:send, node_id(), struct()}
           | {:reply, client_id :: term(), Reply.t() | RequestNumber.t()}
           | :restart_heartbeat_timer
@@ -103,6 +101,7 @@ defmodule Vsr.Replica do
           start_view_changes: [node_id()],
           do_view_changes: %{optional(node_id()) => DoViewChange.t()},
           do_view_change_sent: boolean(),
+          log_write: VsrServer.log_write(),
           effects: [effect()]
         }
 
@@ -124,6 +123,7 @@ defmodule Vsr.Replica do
                 start_view_changes: [],
                 do_view_changes: %{},
                 do_view_change_sent: false,
+                log_write: nil,
                 effects: []
               ]
 
@@ -197,14 +197,14 @@ defmodule Vsr.Replica do
   for, in order.
   """
   @spec step(t(), event()) :: {t(), [effect()]}
-  def step(%__MODULE__{effects: []} = replica, event) do
+  def step(%__MODULE__{effects: [], log_write: nil} = replica, event) do
     durable = durable_state(replica)
     stepped = route(event, replica)
 
-    # §8 (correction): a change to the durable state reaches the disk even
-    # when the step sends nothing, so that a restart loses nothing.
+    # §8 (correction): a change to the durable state or the log reaches the
+    # disk even when the step sends nothing, so that a restart loses nothing.
     stepped =
-      if durable_state(stepped) == durable,
+      if durable_state(stepped) == durable and stepped.log_write == nil,
         do: stepped,
         else: emit_persist(stepped)
 
@@ -1072,18 +1072,23 @@ defmodule Vsr.Replica do
       %{extra_op_number: entry.op_number}
     )
 
-    emit(
-      %{
-        replica
-        | log: replica.log ++ [entry],
-          op_number: entry.op_number,
-          client_table: record_request(replica.client_table, entry)
-      },
-      {:log_append, entry}
-    )
+    %{
+      replica
+      | log: replica.log ++ [entry],
+        op_number: entry.op_number,
+        client_table: record_request(replica.client_table, entry),
+        log_write: pending_append(replica.log_write, entry)
+    }
   end
 
-  defp replace_log(replica, entries), do: emit(%{replica | log: entries}, {:log_replace, entries})
+  defp replace_log(replica, entries),
+    do: %{replica | log: entries, log_write: {:replace, entries}}
+
+  # The log's change since the last write to disk, as one write: an append to
+  # it, or a replacement of all of it.
+  defp pending_append(nil, entry), do: {:append, [entry]}
+  defp pending_append({:append, entries}, entry), do: {:append, entries ++ [entry]}
+  defp pending_append({:replace, entries}, entry), do: {:replace, entries ++ [entry]}
 
   defp log_entries_from(log, op_number), do: Enum.filter(log, &(&1.op_number >= op_number))
 
@@ -1110,7 +1115,10 @@ defmodule Vsr.Replica do
   defp send_to(replica, node_id, message),
     do: replica |> emit_persist() |> emit({:send, node_id, message})
 
-  defp emit_persist(replica), do: emit(replica, {:persist, durable_state(replica)})
+  # SPECIFICATION.md §8 (correction): the durable state and the log reach the
+  # disk together, so that a restart finds them as one step left them.
+  defp emit_persist(replica),
+    do: emit(%{replica | log_write: nil}, {:persist, durable_state(replica), replica.log_write})
 
   defp emit(replica, effect), do: %{replica | effects: [effect | replica.effects]}
 end

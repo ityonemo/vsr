@@ -25,7 +25,7 @@ defmodule MaelstromKvTest do
     # Set up DETS log
     table_name = String.to_atom("test_log_#{unique_id}")
     {:ok, log} = :dets.open_file(table_name, file: String.to_charlist(dets_file))
-    VsrServer.set_log(pid, log)
+    VsrServer.set_log(pid, {log, []})
 
     # Clean up DETS file on test completion
     on_exit(fn ->

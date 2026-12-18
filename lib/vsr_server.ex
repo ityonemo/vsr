@@ -22,8 +22,8 @@ defmodule VsrServer do
   effects the event calls for. VsrServer is the process around it. It turns
   messages and timers into events, and carries out the effects in order
   through this module's callbacks: `c:send_vsr/3` and `c:send_reply/3` for
-  messages, `c:persist_state/2` and the `log_*` callbacks for stable
-  storage. It runs the timers itself.
+  messages, `c:persist/4` for stable storage, and the `log_*` callbacks to
+  read the log. It runs the timers itself.
 
   ## Basic Usage
 
@@ -480,10 +480,6 @@ defmodule VsrServer do
       end
 
       @doc false
-      # the default implementation keeps nothing: a replica that restarts starts over.
-      def persist_state(_durable_state, _vsr_state), do: :ok
-
-      @doc false
       def load_state(_vsr_state), do: nil
 
       defoverridable child_spec: 1,
@@ -497,7 +493,6 @@ defmodule VsrServer do
                      send_vsr: 3,
                      monitor_node: 3,
                      send_reply: 3,
-                     persist_state: 2,
                      load_state: 1
     end
   end
@@ -637,13 +632,6 @@ defmodule VsrServer do
   @callback monitor_node(node_id :: term, message :: term, inner_state :: term) :: reference
 
   @doc """
-  Appends an entry to the VSR log.
-
-  Required callback - must be implemented by all VSR modules.
-  """
-  @callback log_append(log :: term, entry :: LogEntry.t()) :: new_log :: term
-
-  @doc """
   Fetches an entry from the VSR log by operation number.
 
   Required callback - must be implemented by all VSR modules.
@@ -673,14 +661,6 @@ defmodule VsrServer do
   @callback log_length(log :: term) :: non_neg_integer
 
   @doc """
-  Replaces the entire VSR log with new entries.
-
-  Used during state transfer and view changes.
-  Required callback - must be implemented by all VSR modules.
-  """
-  @callback log_replace(log :: term, entries :: [LogEntry.t()]) :: new_log :: term
-
-  @doc """
   Clears all entries from the VSR log.
 
   Required callback - must be implemented by all VSR modules.
@@ -703,9 +683,8 @@ defmodule VsrServer do
             ) :: term
 
   @typedoc """
-  The replica state that must reach stable storage before the replica sends
-  any message (SPECIFICATION.md §8). The log is made durable through the
-  `log_*` callbacks.
+  The replica state that must reach stable storage, with the log, before the
+  replica sends any message (SPECIFICATION.md §8).
   """
   @type durable_state :: %{
           view_number: non_neg_integer(),
@@ -714,22 +693,36 @@ defmodule VsrServer do
           commit_number: non_neg_integer()
         }
 
-  @doc """
-  Writes the durable state to stable storage.
-
-  VsrServer calls this before it sends any message, client replies included,
-  with the state that message reflects, and sends only once it returns: the
-  write must be durable when it returns. Implementations may skip a write
-  when the state is unchanged.
-
-  The default does nothing, so a replica that restarts starts over. That is
-  safe only while no replica ever restarts; see SPECIFICATION.md §8.
+  @typedoc """
+  The change to the log since the last write: none, entries appended to it,
+  or all of it replaced.
   """
-  @callback persist_state(durable_state :: durable_state(), inner_state :: term) :: term
+  @type log_write :: nil | {:append, [LogEntry.t()]} | {:replace, [LogEntry.t()]}
 
   @doc """
-  Reads the durable state last written by `c:persist_state/2`, when the
-  replica starts. Returns `nil` for a replica that has never written any.
+  Writes the durable state and the change to the log to stable storage, and
+  returns the new log.
+
+  The write must be atomic: after a crash the disk holds either all of it or
+  none of it. A crash between a log write and a durable-state write would
+  restart the replica with a log from one step and a view from another,
+  which can make a primary send two different PREPAREs for the same view and
+  op-number. VsrServer calls this before it sends any message, client
+  replies included, with the state that message reflects, and sends only
+  once it returns: the write must be durable when it returns.
+
+  Required callback - must be implemented by all VSR modules.
+  """
+  @callback persist(
+              log :: term,
+              durable_state :: durable_state(),
+              log_write :: log_write(),
+              inner_state :: term
+            ) :: new_log :: term
+
+  @doc """
+  Reads the durable state last written by `c:persist/4`, when the replica
+  starts. Returns `nil` for a replica that has never written any.
 
   On a restart VsrServer takes `op_number` from the log and re-applies the
   committed operations to the state machine through `c:handle_commit/2`.
@@ -1001,19 +994,13 @@ defmodule VsrServer do
 
   defp apply_effects(state, effects), do: Enum.reduce(effects, state, &apply_effect/2)
 
-  # A write of the state already on disk is skipped.
-  defp apply_effect({:persist, durable}, %{persisted: durable} = state), do: state
+  # A write that changes nothing on disk is skipped.
+  defp apply_effect({:persist, durable, nil}, %{persisted: durable} = state), do: state
 
-  defp apply_effect({:persist, durable}, state) do
-    state.replica.module.persist_state(durable, state.replica.inner)
-    %{state | persisted: durable}
+  defp apply_effect({:persist, durable, log_write}, state) do
+    log = state.replica.module.persist(state.log, durable, log_write, state.replica.inner)
+    %{state | log: log, persisted: durable}
   end
-
-  defp apply_effect({:log_append, entry}, state),
-    do: %{state | log: state.replica.module.log_append(state.log, entry)}
-
-  defp apply_effect({:log_replace, entries}, state),
-    do: %{state | log: state.replica.module.log_replace(state.log, entries)}
 
   defp apply_effect({:send, node_id, message}, state) do
     state.replica.module.send_vsr(node_id, message, state.replica.inner)
@@ -1116,12 +1103,11 @@ defmodule VsrServer do
   defp wrap_inner({:stop, reason, inner}, state), do: {:stop, reason, put_inner(state, inner)}
 
   @log_callbacks [
-    log_append: 2,
+    persist: 4,
     log_fetch: 2,
     log_get_all: 1,
     log_get_from: 2,
     log_length: 1,
-    log_replace: 2,
     log_clear: 1
   ]
 

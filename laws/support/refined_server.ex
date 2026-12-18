@@ -15,9 +15,9 @@ defmodule Vsr.Laws.RefinedServer do
 
   The message `:law_restart` crashes and restarts the replica in place, as
   `SPECIFICATION.md` §8 (correction) describes: everything in memory is lost,
-  and `VsrServer.init/1` restarts it from its disk. The disk is the log,
-  which `Vsr.LawKv` keeps durable by substitution (CONFORMANCE.md §0.2), and
-  the state the replica last wrote with `persist_state/2`. The mailbox is
+  and `VsrServer.init/1` restarts it from its disk: the durable state and the
+  log the replica last wrote together with `persist/4`, which `Vsr.LawKv`
+  keeps in the process dictionary (CONFORMANCE.md §0.2). The mailbox is
   kept, which is a delay of those messages. In the model a restart changes
   nothing (`Vrr.restart`), so the check is that the abstract state is the
   same after it.
@@ -131,7 +131,6 @@ defmodule Vsr.Laws.RefinedServer do
   end
 
   defp restart(state) do
-    Process.put(:law_log, state.vsr.log)
     start()
     {:ok, vsr} = VsrServer.init(state.args)
     check(%{state | fault: nil}, vsr, :restart)

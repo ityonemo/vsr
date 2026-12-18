@@ -30,7 +30,7 @@ goes through. These are the only deviations from the paper:
 |---|---|---|---|
 | §7 case 2 | A replica that hears of a later view cuts its log back to its `commit_number` at once. | It waits in view-change, keeps its log, and replaces the entries after `commit_number` only when NEW-STATE arrives. | Safety: cutting the log early can lose a committed operation (5-replica counterexample in §7). |
 | §7 | A replica that installs NEW-STATE sends nothing. | It sends PREPARE-OK for its new op-number, as §6.4 does after START-VIEW. | Liveness: otherwise, with exactly `f + 1` replicas up, the primary can wait forever for that backup's acknowledgement (§7). |
-| §8 | A crashed replica recovers its state from the others, without disk. | A replica writes its state to disk before sending anything, and restarts from it. | Safety: diskless recovery can lose a committed operation (3-replica counterexample in §8). |
+| §8 | A crashed replica recovers its state from the others, without disk. | A replica writes its state, log included, to disk in one atomic write before sending anything, and restarts from it. | Safety: diskless recovery can lose a committed operation, and a write torn between the log and the rest gives two PREPAREs for one op-number (3-replica counterexamples in §8). |
 
 How a particular implementation conforms to this specification is recorded
 separately, in [`CONFORMANCE.md`](CONFORMANCE.md), which follows the same
@@ -463,7 +463,9 @@ committed, and be lost in a view change [VRR §4.3].
 message, and after a crash it reloads that state and carries on. The state
 written is `view_number`, `status`, `log` (so `op_number`),
 `commit_number`, `last_normal_view`, and whether it has sent DO-VIEW-CHANGE
-in its view. `commit_number` must be durable too. A primary that came back
+in its view. It writes them in one atomic write: after a crash the disk
+holds all of what the replica last wrote or none of it, never its log from
+one step and the rest from another. `commit_number` must be durable too. A primary that came back
 with a lower one could stall: backups do not acknowledge, after START-VIEW,
 operations it marked committed (§6.4), so the primary could not commit them
 again. The `client_table` and the service state are rebuilt from the
@@ -513,6 +515,23 @@ R0:
 No more than `f` replicas are ever recovering at once. Production
 implementations of VR, such as TigerBeetle, write the log and view state to
 disk before they acknowledge or take part in a view change.
+
+*Why the write is atomic.* A replica that writes its log and the rest of its
+state separately can crash between the two writes. It then restarts with a
+log from one view and a view-number from an earlier one. With `n = 3`, in
+view 0 with primary R0:
+
+1. R0 prepares `a` as op 1 of view 0.
+2. R1 and R2 move to view 1 and send DO-VIEW-CHANGE with empty logs, and R1,
+   the primary of view 1, starts it with an empty log.
+3. R0 installs the START-VIEW: it writes the empty log, and crashes before it
+   writes its view. It restarts as the primary of view 0, normal, with an
+   empty log.
+4. R0 prepares `b` as op 1 of view 0.
+
+There are now two PREPAREs for op 1 of view 0, with different requests,
+which breaks S4 (§9.2), on which the safety argument rests [VRR §8.1]: the
+backups' PREPARE-OKs for one count toward committing the other.
 
 ### 8.1 Client recovery [VRR §4.5]
 

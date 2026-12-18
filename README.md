@@ -163,6 +163,11 @@ accepts once.
   operation. The trace takes eleven steps, each one allowed by the paper,
   with no more than `f` replicas recovering at once. The model and the code
   restart from disk instead (§8, correction).
+- **The disk write must be atomic** (`Vrr/TornWrite.lean`): if a crash can
+  fall between writing a replica's log and writing the rest of its state, an
+  eight-step trace gives two different PREPAREs for the same op-number of
+  the same view, breaking S4. So a replica writes both in one atomic write
+  (`persist/4`).
 - **No reachable state is stuck** (`Vrr/Liveness.lean`): from any reachable
   state, any `f + 1` replicas can, on their own, reach a view whose primary
   is among them and commit any new request.

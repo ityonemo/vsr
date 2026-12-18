@@ -40,7 +40,10 @@ it crashed stay in the network and still count, but the replica forgets them
 writes its state to disk before it sends anything, and restarts from disk.
 Both crash rules are here: `restart` is the corrected one, and
 `crashDiskless` with `answerRecovery` and `recover` is the paper's, used only
-by `NextPaper`.
+by `NextPaper`. `restart` takes the write to disk to be atomic: a replica
+writes its log and the rest of its state at once. `tornRestart`, used only
+by `NextTorn`, drops that, and two PREPAREs for the same op-number of the
+same view follow (`Vrr/TornWrite.lean`).
 
 ## Refinement for §7 case 2
 
@@ -408,6 +411,18 @@ def Step : Prop :=
 /-- The paper's diskless recovery, steps 2 and 3. -/
 def PaperRecovery : Prop := answerRecovery p s s' ∨ recover p s s'
 
+/--
+A crash in the middle of a step's write to disk, between its log and the rest
+of its state. The replica restarts with the log the step wrote and everything
+else as before the step, and none of the step's messages sent. §8
+(correction) rules this out by writing both at once; `NextTorn` allows it,
+to show why (`Vrr/TornWrite.lean`).
+-/
+def tornRestart : Prop :=
+  ∃ s'' : Sys c Cmd, Step p s s'' ∧
+    s'.procs = update s.procs p { s.procs p with log := (s''.procs p).log } ∧
+    s'.msgs = s.msgs
+
 end actions
 
 /-! ## Behaviours -/
@@ -432,6 +447,13 @@ inductive Reachable : Sys c Cmd → Prop where
 inductive ReachableNoCrash : Sys c Cmd → Prop where
   | init {s} : Init s → ReachableNoCrash s
   | step {s s'} : ReachableNoCrash s → NextNoCrash s s' → ReachableNoCrash s'
+
+/-- Any step, with crashes that may tear a step's write to disk. -/
+def NextTorn (s s' : Sys c Cmd) : Prop := ∃ p, Step p s s' ∨ restart p s s' ∨ tornRestart p s s'
+
+inductive ReachableTorn : Sys c Cmd → Prop where
+  | init {s} : Init s → ReachableTorn s
+  | step {s s'} : ReachableTorn s → NextTorn s s' → ReachableTorn s'
 
 /-- A step under the paper's rules as written: crashes lose state, and §4.3 recovers it. -/
 def NextPaper (s s' : Sys c Cmd) : Prop :=

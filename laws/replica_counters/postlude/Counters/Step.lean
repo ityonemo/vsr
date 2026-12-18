@@ -52,10 +52,26 @@ theorem emit_final {v : Term} (holds : Final v) (x : Term) : Returns Final («em
     Term.true, update_bound effects, Returns_ok]
   exact holds.put_effects (x :: E)
 
+theorem Final.put_log_write {entries : List (Term × Term)} (y : Term) (holds : Final (.map entries)) :
+    Final (.map (Term.mapPut (.atom "log_write") y entries)) := by
+  obtain ⟨struct, ⟨L, C, log, op, commit, le⟩, ⟨E, effects⟩⟩ := holds
+  exact ⟨struct.put (by decide), ⟨L, C, log.put (by decide), op.put (by decide), commit.put (by decide), le⟩,
+    ⟨E, effects.put (by decide)⟩⟩
+
 open Elixir.Vsr.Replica in
 theorem emit_persist_final {v : Term} (holds : Final v) : Returns Final («emit_persist/1» v) := by
+  obtain ⟨entries, rfl⟩ := holds.map
   unfold «emit_persist/1»
-  exact Returns.bind (durable_total v) fun _ _ => emit_final holds _
+  dsimp only
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+  refine Returns.bind (Q := Final) ?_ fun v' final' => ?_
+  · rcases update_cases (.atom "log_write") (.atom "nil") entries with updated | ⟨e, raised, ne⟩
+    · rw [updated, Returns_ok]; exact holds.put_log_write _
+    · rw [raised, Returns_error]; exact ne
+  refine Returns.bind (durable_total _) fun _ _ => ?_
+  refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
+    fun _ => ?_
+  exact emit_final final' _
 
 /-- What the counters law needs of a step: it returns `{stepped, effects}`
 with consistent counters. -/
@@ -116,9 +132,11 @@ theorem step_of_route (d : Dispatcher) {r event : Term}
     refine Returns.bind (durable_total _) fun durable _ => ?_
     refine Returns.bind (route entries rfl effects) fun stepped final => ?_
     refine Returns.bind (durable_total _) fun durable' _ => ?_
+    refine Returns.bind (Q := fun _ => True) (andAlso_total _ (by simp [Erlang.erlang.«==/2»])
+      (read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
+        fun _ => by simp [Erlang.erlang.«==/2»])) fun _ _ => ?_
     refine Returns.bind (Q := Final) ?_ fun persisted pfinal => ?_
-    · simp only [Erlang.erlang.«==/2», Except.ok_bind]
-      split
+    · split
       all_goals first
         | exact emit_persist_final final
         | (simp only [Except.pure_eq_ok, Returns_ok]; exact final)
