@@ -196,7 +196,10 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   The law `restore_exact` covers any replica and anything a disk can hold
   after `persist/4`: a restart either crashes or gives back exactly the log
   on disk, an `op_number` equal to its length, and every field of the
-  durable state (§8, correction).
+  durable state (§8, correction). The law `fresh_counters` covers a replica
+  as `VsrServer.init/1` first starts it, with any node id, list of replicas
+  and cluster size, and an empty disk: the start either crashes or gives
+  consistent counters.
 
   The precondition takes two facts from the protocol, both consequences of
   S2, which is proved of `Vrr`: the DO-VIEW-CHANGE messages a replica holds
@@ -225,11 +228,13 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   - the replica names the others as the model does. No step changes its
     node id, cluster size or set of replicas.
 
-  Facts about the model, such as a message's commit-number being within its
-  log, come from the model's invariant. Not yet proved: that a new replica
-  holds of the model's initial state, that a restart from the disk holds of
-  the model's restart, and the composition of replicas into a cluster whose
-  network carries the messages the model's does.
+  A replica as a server first starts it holds of the model's initial state
+  (`fresh_holds`, `Refine/Fresh.lean`), given that its configuration names
+  the others as the model does. Facts about the model, such as a message's
+  commit-number being within its log, come from the model's invariant. Not
+  yet proved: that a restart from the disk holds of the model's restart,
+  and the composition of replicas into a cluster whose network carries the
+  messages the model's does.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx

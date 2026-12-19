@@ -271,6 +271,31 @@ defmodule Vsr.Laws.ReplicaProperties do
         restored.do_view_change_sent == durable.do_view_change_sent
 
   @doc """
+  A replica as a server starts it for the first time (`VsrServer.init/1`):
+  new, configured as `node_id` of the group `replicas`, with an empty disk.
+  """
+  def fresh(node_id, replicas, cluster_size),
+    do: Replica.restore(Replica.new(Vsr.LawKv, {node_id, replicas, cluster_size}, []), [], nil)
+
+  @doc """
+  Whether a replica as a server first starts it has consistent counters. A
+  start that raises is a server that fails to start, which loses nothing, so
+  the law states what holds of every start that returns.
+  """
+  def fresh_consistent?(node_id, replicas, cluster_size) do
+    case safe_fresh(node_id, replicas, cluster_size) do
+      {:ok, replica} -> counters_consistent?(replica)
+      :crashed -> true
+    end
+  end
+
+  defp safe_fresh(node_id, replicas, cluster_size) do
+    {:ok, fresh(node_id, replicas, cluster_size)}
+  catch
+    _kind, _reason -> :crashed
+  end
+
+  @doc """
   Whether the replica `step/2` returns for `event` keeps its counters
   consistent. A step that raises is a crash, so it keeps them vacuously; a
   step that returns must return a replica whose counters are consistent.

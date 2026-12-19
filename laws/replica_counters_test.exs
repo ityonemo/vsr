@@ -40,5 +40,10 @@ defmodule Vsr.Laws.ReplicaCountersTest do
       requires: ReplicaProperties.restorable?(replica, entries, durable),
       ensures: ReplicaProperties.restore_exact?(replica, entries, durable),
       proof: ~LEAN"exact restore_law replica entries durable requires"
+
+    law fresh_counters(node_id, replicas, cluster_size),
+      requires: is_list(replicas),
+      ensures: ReplicaProperties.fresh_consistent?(node_id, replicas, cluster_size),
+      proof: ~LEAN"exact Refine.fresh_law node_id replicas cluster_size requires"
   end
 end
