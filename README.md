@@ -203,6 +203,24 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   agree with each other, and a START-VIEW's log covers what the replica has
   committed. A second law, `get_request_number_keeps_counters`, proves the
   same for GET-REQUEST-NUMBER with only consistent counters assumed.
+
+  The same postlude proves that every step refines the model
+  (`step_refines`, `laws/replica_counters/postlude/Refine/Main.lean`). Take
+  a reachable state of `Vrr` whose replica `p` the code's replica abstracts:
+  its view, status, log, commit-number and, in view change, its last normal
+  view, together with the votes, PREPARE-OKs and DO-VIEW-CHANGEs it holds,
+  each matching a message on the network. Then any event `step/2` handles,
+  if the step does not crash, is a sequence of `Vrr`'s steps of `p` that
+  ends in a reachable state the new replica abstracts. Every message the
+  step sends is on that state's network. The events are each protocol
+  message (the model's message on the network), a client's REQUEST and
+  GET-REQUEST-NUMBER, and the two timers.
+
+  Facts about the model, such as a message's commit-number being within its
+  log, come from the model's invariant. Three facts about the code are
+  still hypotheses. The client table agrees with the log, as SPECIFICATION.md
+  §6.5 asks. The replica names the others as the model does. Its counters
+  are consistent, which the law above proves.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx

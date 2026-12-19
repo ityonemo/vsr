@@ -264,6 +264,7 @@ all pass:
   - Within two turns a fault can meet at most one write or view change; longer runs that combine them are beyond these bounds.
 - Lynx appears to deliver the messages a replica receives in the order they were sent, so a backup a client asks for its request number has already handled every PREPARE the primary sent before. The laws therefore never see a lagging backup answer, and asking a single replica instead of `f + 1` passes them. The `f + 1` rule rests on the argument in §8.1.
 - The refinement is to a transcription of the model: the Elixir of `Vsr.Laws.Refinement` is checked against `lean/Vrr/Model.lean` by reading, not by proof.
+- Apart from these bounded checks, `step_refines` (`laws/replica_counters/postlude/Refine/Main.lean`) proves in Lean, against `lean/Vrr/Model.lean` itself and for every input, that `Vsr.Replica.step/2` refines the model from every reachable state. It assumes three facts about the code: the client table agrees with the log (§6.5), the replica names its peers as the model does, and its counters are consistent (the law `step_keeps_counters`). Proving the first one also found F30.
 
 The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to the spec after that, and pass the same laws.
 

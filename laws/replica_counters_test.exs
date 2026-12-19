@@ -23,7 +23,7 @@ defmodule Vsr.Laws.ReplicaCountersTest do
   laws "replica counters" do
     Vsr.Laws.Setup.cutoffs()
     dynamic &Vsr.LawKv.handle_commit/2
-    postlude "replica_counters/postlude"
+    postlude ["replica_counters/postlude", "../lean"]
 
     law get_request_number_keeps_counters(replica, client_id),
       requires: ReplicaProperties.counters_consistent?(replica),
