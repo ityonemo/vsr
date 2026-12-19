@@ -216,11 +216,14 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   message (the model's message on the network), a client's REQUEST and
   GET-REQUEST-NUMBER, and the two timers.
 
-  Facts about the model, such as a message's commit-number being within its
-  log, come from the model's invariant. Three facts about the code are
-  still hypotheses. The client table agrees with the log, as SPECIFICATION.md
-  §6.5 asks. The replica names the others as the model does. Its counters
-  are consistent, which the law above proves.
+  The abstraction also asks that the client table agree with the log
+  (SPECIFICATION.md §6.5): each log entry's request is at most its client's
+  record. Every step keeps this, so it holds of every replica that starts
+  with an empty table and log. Facts about the model, such as a message's
+  commit-number being within its log, come from the model's invariant. Two
+  facts about the code are still hypotheses: the replica names the others
+  as the model does, and its counters are consistent, which the law above
+  proves.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx

@@ -148,7 +148,7 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
   have abs₁ : Abs (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) (s₁.procs p) := by
     rw [same]
     exact ⟨abs.view.put (by decide), abs.status.put (by decide), abs.live, ⟨L, log'.put (by decide), logAbs⟩,
-      abs.commit.put (by decide), fun h => (abs.lnv h).put (by decide), fun _ => Bound.put_same⟩
+      abs.commit.put (by decide), fun h => (abs.lnv h).put (by decide), fun _ => Bound.put_same, abs.table_put _⟩
   have post₁ : PostAt ids p s s₁ (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) :=
     ⟨steps.snoc step, abs₁, (mem.put _).mono (by rw [same]) fun _ h => List.mem_append_left _ h,
       Lf, effects.put (by decide), ok.mono fun _ h => List.mem_append_left _ h⟩

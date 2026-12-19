@@ -1,6 +1,6 @@
 module
 
-public import Refine.Commit
+public import Refine.Table
 
 @[expose] public section
 
@@ -172,5 +172,122 @@ theorem apply_committed_any (depth : Nat) {v : Term} {L : List Term} {O C : Int}
   · simpa using holds
   · refine Returns.bind (emit_persist_qb holds (by simp [committedKeys])) fun _ holds' => ?_
     exact emit_replies_qb _ holds' executed
+
+/-- Each element of the list paired with a result. -/
+def PairsOf (l₀ : List Term) (v : Term) : Prop :=
+  ∃ ys a, v = .tuple #[Term.list ys, a] ∧ ∀ y ∈ ys, ∃ x ∈ l₀, ∃ r, y = .tuple #[x, r]
+
+theorem mapfoldl_pairs (d : Dispatcher) (f : Term) (l₀ : List Term)
+    (each : ∀ x ∈ l₀, ∀ a, Returns (fun t => ∃ r a', t = .tuple #[.tuple #[x, r], a']) (d.pure f #[x, a])) :
+    ∀ (l : List Term) (a : Term), (∀ x ∈ l, x ∈ l₀) →
+      Returns (PairsOf l₀) (Elixir.Enum.«-map_reduce/3-lists^mapfoldl/2-/3» d (Term.list l) a f)
+  | [], a, _ => by
+    unfold Elixir.Enum.«-map_reduce/3-lists^mapfoldl/2-/3»
+    simp only [Term.list, Erlang.erlang.«is_function/2»]
+    split <;> simp_all [Erlang.erlang.«error/2»] <;> split <;> simp_all [PairsOf]
+    all_goals first | exact ⟨[], a, rfl, by simp⟩ | exact ⟨[], rfl, by simp⟩
+  | x :: rest, a, sub => by
+    unfold Elixir.Enum.«-map_reduce/3-lists^mapfoldl/2-/3»
+    refine Returns.bind (each x (sub x List.mem_cons_self) a) fun r ⟨res, a', hr⟩ => ?_
+    subst hr
+    simp only []
+    refine Returns.bind (mapfoldl_pairs d f l₀ each rest a' fun y hy => sub y (List.mem_cons_of_mem _ hy))
+      fun r' ⟨ys, a'', hr', all⟩ => ?_
+    subst hr'
+    simp only [Returns_pure]
+    refine ⟨_ :: ys, a'', rfl, fun y hy => ?_⟩
+    rcases List.mem_cons.mp hy with rfl | hy
+    · exact ⟨x, sub x List.mem_cons_self, res, rfl⟩
+    · exact all y hy
+
+open Elixir.Vsr.Replica in
+theorem execute_pair (depth : Nat) {v : Term} {L : List Term} {O : Int} {C : Term}
+    (base : Base v L O C) (entry inner : Term) :
+    Returns (fun t => ∃ r a', t = .tuple #[.tuple #[entry, r], a']) («execute/3» (disp (depth + 1)) v entry inner) := by
+  unfold «execute/3»
+  simp only [Except.pure_eq_ok, Except.ok_bind, disp, Erlang.program.«Elixir.Vsr.Replica:-execute/3-fun-0-/0».pure]
+  refine Returns.bind (execute_fun_total depth base entry inner) fun _ _ => ?_
+  split
+  · simp only [Returns_ok]; exact ⟨_, _, rfl⟩
+  · simp
+
+open Elixir.Vsr.Replica in
+/-- Executing committed operations keeps the client table in agreement with
+the log: it records the results of log entries. -/
+theorem apply_committed_table (depth : Nat) {v : Term} {L : List Term} {O C : Int} {T : List (Term × Term)}
+    (base : Base v L O (.integer C)) (bound : Bound "client_table" v (.map T)) (ok : TableOk T L)
+    (n : Int) (reply : Term) :
+    Returns (fun v' => ∃ T', Bound "client_table" v' (.map T') ∧ TableOk T' L)
+      («apply_committed_operations/3» (disp (depth + 2)) v (.integer n) reply) := by
+  obtain ⟨entries, rfl⟩ := base.map
+  unfold «apply_committed_operations/3»
+  dsimp only
+  have commit := bound_iff.mp base.commit
+  simp only [Erlang.erlang.«map_get/2», commit, Erlang.erlang.«=</2_integers», Except.ok_bind,
+    Except.tryWith_ok, Except.pure_eq_ok]
+  by_cases small : n ≤ C
+  · simp only [small, ↓reduceIte, Except.guard_ok, Term.true, Returns_ok]
+    exact ⟨T, bound, ok⟩
+  simp only [small, ↓reduceIte, Except.guard_ok, Term.false]
+  simp only [base.log, base.commit, Except.pure_eq_ok, Except.ok_bind]
+  tbind
+  refine Returns.bind (Q := fun t => ∃ l', t = Term.list l' ∧ ∀ x ∈ l', x ∈ L) ?_ fun entries' ⟨l, hl, sub⟩ => ?_
+  · unfold «log_entries_range/3»
+    simp only [Except.pure_eq_ok, Except.ok_bind]
+    refine filter_sub _ _ (fun x => ?_) L
+    simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-log_entries_range/3-fun-0-/1».pure]
+    unfold «-log_entries_range/3-fun-0-/3»
+    read
+    exact andAlso_total _ (by total) (by read_only; total)
+  subst hl
+  read
+  refine Returns.bind (Q := PairsOf L) ?_ fun r paired => ?_
+  · unfold Elixir.Enum.«map_reduce/3»
+    simp only [Erlang.erlang.«is_list/1_list», Except.guard_ok, Term.true]
+    refine mapfoldl_pairs _ _ L (fun x _ a => ?_) l _ sub
+    simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-apply_committed_operations/3-fun-0-/2».pure]
+    unfold «-apply_committed_operations/3-fun-0-/3»
+    exact execute_pair depth base x a
+  obtain ⟨executed, inner, rfl, pairs⟩ := paired
+  simp only [bound, Except.pure_eq_ok, Except.ok_bind]
+  refine Returns.bind (reduce_list_mem _ (fun _ a => ∃ T', a = .map T' ∧ TableOk T' L) _ executed
+    (fun done y a hy ⟨A, ha, okA⟩ => ?_) _ ⟨T, rfl, ok⟩) fun t ⟨T', ht, ok'⟩ => ?_
+  · subst ha
+    obtain ⟨x, hx, res, rfl⟩ := pairs y hy
+    simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-apply_committed_operations/3-fun-1-/2».pure]
+    unfold «-apply_committed_operations/3-fun-1-/2»
+    exact record_result_ok okA hx res
+  subst ht
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound base.commit, Except.ok_bind]
+  rcases update_cases (.atom "inner") inner (Term.mapPut (.atom "commit_number") (.integer n) entries) with
+    updated | ⟨e, raised, ne⟩
+  case inr =>
+    simp only [raised, Except.error_bind, Except.ok_bind, Returns_error]
+    exact ne
+  have table' : Bound "client_table"
+      (.map (Term.mapPut (.atom "inner") inner (Term.mapPut (.atom "commit_number") (.integer n) entries)))
+      (.map T) := (bound.put (by decide)).put (by decide)
+  simp only [updated, Except.ok_bind, update_bound table']
+  let v₁ := Term.map (Term.mapPut (.atom "client_table") (.map T')
+    (Term.mapPut (.atom "inner") inner (Term.mapPut (.atom "commit_number") (.integer n) entries)))
+  have holds : QB v₁ L O (.integer n) ["log_write"] v₁ :=
+    ⟨((base.put_commit _).put (by decide)).put_table T', Quiet.refl _ _⟩
+  have finish : ∀ v', QB v₁ L O (.integer n) ["log_write"] v' →
+      ∃ T'', Bound "client_table" v' (.map T'') ∧ TableOk T'' L := fun v' ⟨_, quiet⟩ =>
+    ⟨T', quiet.1 _ (by simp) _ Bound.put_same, ok'⟩
+  refine Returns.bind (Q := fun _ => True) (andAlso_total _ (by simp) (primary?_total _ base)) fun _ _ => ?_
+  try simp only [Except.guard_ok]
+  split
+  · simpa using finish _ holds
+  · refine Returns.bind (emit_persist_qb holds (by simp)) fun _ holds' => ?_
+    exact (emit_replies_qb _ holds' executed).mono finish
+
+open Elixir.Vsr.Replica in
+theorem apply_committed2_table (depth : Nat) {v : Term} {L : List Term} {O C : Int} {T : List (Term × Term)}
+    (base : Base v L O (.integer C)) (bound : Bound "client_table" v (.map T)) (ok : TableOk T L) (n : Int) :
+    Returns (fun v' => ∃ T', Bound "client_table" v' (.map T') ∧ TableOk T' L)
+      («apply_committed_operations/2» (disp (depth + 2)) v (.integer n)) := by
+  unfold «apply_committed_operations/2»
+  exact apply_committed_table depth base bound ok n _
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

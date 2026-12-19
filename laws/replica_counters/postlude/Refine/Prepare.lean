@@ -35,6 +35,28 @@ theorem append_keeps {v : Term} {L : List Term} {O : Int} {C : Term}
   simp only [appendKeys, List.mem_cons, List.not_mem_nil, or_false, not_or] at hk
   exact (((h.put (Ne.symm hk.1)).put (Ne.symm hk.2.1)).put (Ne.symm hk.2.2.1)).put (Ne.symm hk.2.2.2)
 
+open Elixir.Vsr.Replica in
+/-- Appending a keyed entry records its request: the table agrees with the
+longer log. -/
+theorem append_table {v : Term} {L : List Term} {O : Int} {C : Term} {T : List (Term × Term)}
+    (base : Base v L O C) (bound : Bound "client_table" v (.map T)) (ok : TableOk T L) {entry : Term}
+    {k : Int} (opn : Bound "op_number" entry (.integer k)) (keyed : Keyed entry) :
+    Returns (fun v' => ∃ T', Bound "client_table" v' (.map T') ∧ TableOk T' (L ++ [entry]))
+      («append_log_entry/2» v entry) := by
+  obtain ⟨entries, rfl⟩ := base.map
+  unfold «append_log_entry/2»
+  simp only [base.log, opn, bound, Except.pure_eq_ok, Except.ok_bind]
+  rw [append_list]
+  simp only [Except.ok_bind]
+  refine Returns.bind (record_request_ok ok keyed) fun t ⟨T', ht, ok'⟩ => ?_
+  subst ht
+  read_any
+  refine Returns.bind (pending_append_total _ _) fun lw _ => ?_
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+  iterate 3 refine update_then ?_
+  refine update_returns ⟨T', ?_, ok'⟩
+  repeat (first | exact Bound.put_same | refine Bound.put ?_ (by decide))
+
 /-- The event PREPARE `v, cmd, n, k`. Its commit-number is at most its
 op-number, as in every PREPARE the model sends. -/
 structure PrepareEvent (e : Term) (v : Nat) (cmd : Term) (n k : Nat) : Prop where
@@ -134,26 +156,33 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     ⟨client, request, op, by rw [next] at *; exact opn', by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup],
       by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup],
       by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup], rfl⟩
-  refine Returns.bind (append_keeps base_h opn') fun v₁ ⟨base₁, keeps₁⟩ => ?_
+  obtain ⟨T, Lt, tb, lb, okT⟩ := abs_h.table
+  rw [list_inj (bound_unique lb base_h.log)] at okT
+  have keyedE : Keyed entry := ⟨client, request, by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup],
+    by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup]⟩
+  refine Returns.bind (Returns.and (append_keeps base_h opn') (append_table base_h tb okT opn' keyedE))
+    fun v₁ ⟨⟨base₁, keeps₁⟩, T₁, tb₁, ok₁⟩ => ?_
   have len₁ : (L.length : Int) + 1 = (((L ++ [entry]).length : Nat) : Int) := by simp
   obtain ⟨E₁, rfl⟩ := base₁.map
   have n_nat : n = (s.procs p).log.length + 1 := by omega
   have k_le : k ≤ (L ++ [entry]).length := by simp; omega
-  refine Returns.bind (Q := QB (.map E₁) (L ++ [entry]) ((L.length : Int) + 1)
-      (.integer ↑(max (s.procs p).commitNum k)) committedKeys) ?_ fun v₂ ⟨base₂, quiet₂⟩ => ?_
+  refine Returns.bind (Q := fun v => QB (.map E₁) (L ++ [entry]) ((L.length : Int) + 1)
+      (.integer ↑(max (s.procs p).commitNum k)) committedKeys v ∧
+      ∃ T', Bound "client_table" v (.map T') ∧ TableOk T' (L ++ [entry])) ?_
+    fun v₂ ⟨⟨base₂, quiet₂⟩, T₂, tb₂, ok₂⟩ => ?_
   · unfold «apply_commit_number/2»
     simp only [base₁.commit, base₁.op, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«=</2_integers»,
       Erlang.erlang.«>/2_integers»]
     by_cases small : (k : Int) ≤ (s.procs p).commitNum
     · have : max (s.procs p).commitNum k = (s.procs p).commitNum := by omega
       simp only [small, ↓reduceIte, Term.true, Returns_ok, this]
-      exact ⟨base₁, Quiet.refl _ _⟩
+      exact ⟨⟨base₁, Quiet.refl _ _⟩, T₁, tb₁, ok₁⟩
     · have big : ¬ (L.length : Int) + 1 < k := by simp at k_le; omega
       have le : (k : Int) ≤ L.length + 1 := by simp at k_le; omega
       have : max (s.procs p).commitNum k = k := by omega
       simp only [small, big, le, ↓reduceIte, Term.false, Term.true, this]
-      unfold «apply_committed_operations/2»
-      exact apply_committed_any depth base₁ k (by omega)
+      exact Returns.and (by unfold «apply_committed_operations/2»; exact apply_committed_any depth base₁ k (by omega))
+        (apply_committed2_table depth base₁ tb₁ ok₁ k)
   let cmd' : Term := .tuple #[client, request, op]
   let ps₁ : Vrr.ProcState Term :=
     { s.procs p with
@@ -177,7 +206,8 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     ⟨keep _ _ (by simp [appendKeys, committedKeys]) abs_h.view,
       keep _ _ (by simp [appendKeys, committedKeys]) abs_h.status, abs.live,
       ⟨L ++ [entry], base₂.log, LogAbs.append logAbs (by rw [Nat.add_comm]; exact (⟨(show L.length + 1 = n by omega) ▸ entryAbs, trivial⟩ : LogAbs (L.length + 1) [entry] [cmd']))⟩,
-      base₂.commit, fun h => by simp [ps₁, normal] at h, fun h => by simp [ps₁, normal] at h⟩
+      base₂.commit, fun h => by simp [ps₁, normal] at h, fun h => by simp [ps₁, normal] at h,
+      ⟨T₂, _, tb₂, base₂.log, ok₂⟩⟩
   have named₂ : Named (disp (depth + 2)) ids p v₂ := named_h.keep keeps₂ (by simp [appendKeys, committedKeys])
     (by simp [appendKeys, committedKeys]) (by simp [appendKeys, committedKeys])
   have mem₂ : Mem ids p v₂ s₁ := (mem_h.keep keeps₂ (by simp [memKeys, appendKeys, committedKeys])).mono

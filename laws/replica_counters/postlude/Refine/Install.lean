@@ -1,6 +1,6 @@
 module
 
-public import Refine.Quiet
+public import Refine.Commit
 
 @[expose] public section
 
@@ -133,26 +133,37 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   have base₂ : Base v₂ (P ++ Ll) n (.integer ps.commitNum) := (base₁.put_log _).put
   have quiet₂ : Quiet installKeys v₁ v₂ :=
     (Quiet.put (by simp [installKeys])).trans (Quiet.put (by simp [installKeys]))
-  refine Returns.bind (rebuild_keeps (depth + 2) base₂ (by omega)) fun v₃ ⟨base₃, keeps₃⟩ => ?_
+  obtain ⟨T, Lt, tb, -, okT⟩ := abs.table
+  have tb₂ : Bound "client_table" v₂ (.map T) := by
+    simp only [v₂, installMap]
+    repeat (refine Bound.put ?_ (by decide))
+    exact tb
+  have keyed : ∀ e ∈ P ++ Ll, Keyed e := fun e he => by
+    rcases List.mem_append.mp he with h | h
+    · exact pre.keyed e h
+    · exact after.keyed e h
+  refine Returns.bind (Returns.and (rebuild_keeps (depth + 2) base₂ (by omega))
+    (rebuild_table (depth + 2) base₂ tb₂ okT.shape keyed)) fun v₃ ⟨⟨base₃, keeps₃⟩, T₃, tb₃, ok₃⟩ => ?_
   have quiet₃ : Quiet installKeys v₁ v₃ :=
     quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
   obtain ⟨E₃, rfl⟩ := base₃.map
   simp only [base₃.commit, committed, Except.pure_eq_ok, Except.ok_bind]
-  refine Returns.bind (Q := QB (.map E₃) (P ++ Ll) n (.integer ↑(max ps.commitNum k)) committedKeys) ?_
-    fun v₄ ⟨base₄, quiet₄⟩ => ?_
+  refine Returns.bind (Q := fun v => QB (.map E₃) (P ++ Ll) n (.integer ↑(max ps.commitNum k)) committedKeys v ∧
+      ∃ T', Bound "client_table" v (.map T') ∧ TableOk T' (P ++ Ll)) ?_
+    fun v₄ ⟨⟨base₄, quiet₄⟩, T₄, tb₄, ok₄⟩ => ?_
   · unfold «apply_commit_number/2»
     simp only [base₃.commit, base₃.op, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«=</2_integers»,
       Erlang.erlang.«>/2_integers»]
     by_cases small : (k : Int) ≤ ps.commitNum
     · have : max ps.commitNum k = ps.commitNum := by omega
       simp only [small, ↓reduceIte, Term.true, Returns_ok, this]
-      exact ⟨base₃, Quiet.refl _ _⟩
+      exact ⟨⟨base₃, Quiet.refl _ _⟩, T₃, tb₃, ok₃⟩
     · have big : ¬ (n : Int) < k := by omega
       have le : (k : Int) ≤ n := by omega
       have : max ps.commitNum k = k := by omega
       simp only [small, big, le, ↓reduceIte, Term.false, Term.true, this]
-      unfold «apply_committed_operations/2»
-      exact apply_committed_any depth base₃ k (by omega)
+      exact Returns.and (by unfold «apply_committed_operations/2»; exact apply_committed_any depth base₃ k (by omega))
+        (apply_committed2_table depth base₃ tb₃ ok₃ k)
   have quiet : Quiet installKeys v₁ v₄ :=
     quiet₃.trans (quiet₄.mono fun key h => by
       simp only [committedKeys, installKeys, List.mem_cons, List.not_mem_nil, or_false] at h ⊢
@@ -174,7 +185,7 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   have abs₄ : Abs v₄ ps₁ :=
     ⟨hv ▸ keep _ _ (by simp [installKeys]) view₁, hs ▸ keep _ _ (by simp [installKeys]) status₁, by simp [hs],
       ⟨P ++ Ll, base₄.log, hl ▸ LogAbs.append pre (by simpa [Nat.add_comm] using after)⟩, hc ▸ base₄.commit,
-      fun h => by simp [hs] at h, fun h => by simp [hs] at h⟩
+      fun h => by simp [hs] at h, fun h => by simp [hs] at h, ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   let s₁ : Vrr.Sys c Term := ⟨Vrr.update s.procs p ps₁, s.msgs ++ [.prepareOk ps.viewNum n p.val]⟩

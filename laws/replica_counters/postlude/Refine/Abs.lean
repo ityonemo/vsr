@@ -51,6 +51,15 @@ def LogAbs : Nat → List Term → List Term → Prop
   | n, e :: es, cmd :: cmds => Entry n e cmd ∧ LogAbs (n + 1) es cmds
   | _, _, _ => False
 
+/-- The client table `T` of the log `L` (§4, §6.5 of SPECIFICATION.md): each
+client's record is its latest request number and either `:pending` or the
+result of executing it, and covers every request of the client in the log. -/
+def TableOk (T : List (Term × Term)) (L : List Term) : Prop :=
+  (∀ key v, Term.mapLookup T key = some v → ∃ rec res : Term, v = .tuple #[rec, res] ∧
+    (res = .atom "pending" ∨ ∃ x, res = .tuple #[.atom "executed", x])) ∧
+  (∀ e ∈ L, ∃ client q rec res : Term, Bound "client_id" e client ∧ Bound "request_number" e q ∧
+    Term.mapLookup T client = some (.tuple #[rec, res]) ∧ Erlang.erlang.«=</2» q rec = .ok Term.true)
+
 /-- The replica term `r` is in the model state `ps`. `last_normal_view` and
 `do_view_change_sent` matter only in view change, where the model reads
 `lastNormalView` and `dvcSent`; the model's
@@ -63,6 +72,8 @@ structure Abs (r : Term) (ps : Vrr.ProcState Term) : Prop where
   commit : Bound "commit_number" r (.integer ps.commitNum)
   lnv : ps.status = .viewChange → Bound "last_normal_view" r (.integer ps.lastNormalView)
   dvc : ps.status = .viewChange → Bound "do_view_change_sent" r (boolTerm ps.dvcSent)
+  /-- Not of the model: the client table agrees with the log (§6.5). -/
+  table : ∃ T L, Bound "client_table" r (.map T) ∧ Bound "log" r (Term.list L) ∧ TableOk T L
 
 variable {c : Vrr.Config}
 
@@ -199,16 +210,27 @@ theorem Mem.empty {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term} 
   ⟨⟨[], svcs, List.nodup_nil, by simp⟩, ⟨[], oks, by simp⟩, ⟨[], dvcs, by simp⟩⟩
 
 def absKeys : List String :=
-  ["view_number", "status", "log", "commit_number", "last_normal_view", "do_view_change_sent"]
+  ["view_number", "status", "log", "commit_number", "last_normal_view", "do_view_change_sent", "client_table"]
 
 theorem Abs.put {E : List (Term × Term)} {ps : Vrr.ProcState Term} {k : String} (y : Term)
     (abs : Abs (.map E) ps) (other : k ∉ absKeys := by decide) :
     Abs (.map (Term.mapPut (.atom k) y E)) ps := by
   simp only [absKeys, List.mem_cons, List.not_mem_nil, or_false, not_or] at other
   obtain ⟨L, log, logAbs⟩ := abs.log
+  obtain ⟨T, L', table, log', ok⟩ := abs.table
   exact ⟨abs.view.put other.1, abs.status.put other.2.1, abs.live,
     ⟨L, log.put other.2.2.1, logAbs⟩, abs.commit.put other.2.2.2.1,
-    fun vc => (abs.lnv vc).put other.2.2.2.2.1, fun vc => (abs.dvc vc).put other.2.2.2.2.2⟩
+    fun vc => (abs.lnv vc).put other.2.2.2.2.1, fun vc => (abs.dvc vc).put other.2.2.2.2.2.1,
+    ⟨T, L', table.put other.2.2.2.2.2.2, log'.put other.2.2.1, ok⟩⟩
+
+/-- Putting a key other than the client table and the log keeps the table's
+agreement with the log. -/
+theorem Abs.table_put {E : List (Term × Term)} {ps : Vrr.ProcState Term} {k : String} (y : Term)
+    (abs : Abs (.map E) ps) (other : k ≠ "client_table" ∧ k ≠ "log" := by decide) :
+    ∃ T L, Bound "client_table" (.map (Term.mapPut (.atom k) y E)) (.map T) ∧
+      Bound "log" (.map (Term.mapPut (.atom k) y E)) (Term.list L) ∧ TableOk T L := by
+  obtain ⟨T, L, table, log, ok⟩ := abs.table
+  exact ⟨T, L, table.put other.1, log.put other.2, ok⟩
 
 /-- Every modelled message the effects `L` send is in the network `msgs`. -/
 def SendsOk (ids : Vrr.Replica c → Term) (L : List Term) (msgs : List (Vrr.Msg Term)) : Prop :=

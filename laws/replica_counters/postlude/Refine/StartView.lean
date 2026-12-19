@@ -109,12 +109,20 @@ theorem start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
   have base₂ : Base v₂ Ll Ll.length (.integer ps.commitNum) := (base₁.put_log _).put
   have quiet₂ : Quiet installKeys v₁ v₂ :=
     (Quiet.put (by simp [installKeys])).trans (Quiet.put (by simp [installKeys]))
-  refine Returns.bind (rebuild_keeps (depth + 2) base₂ (by omega)) fun v₃ ⟨base₃, keeps₃⟩ => ?_
+  obtain ⟨T, Lt, tb, lb, okT⟩ := abs.table
+  have tb₂ : Bound "client_table" v₂ (.map T) := by
+    simp only [v₂, startMap]
+    repeat (refine Bound.put ?_ (by decide))
+    exact tb
+  refine Returns.bind (Returns.and (rebuild_keeps (depth + 2) base₂ (by omega))
+    (rebuild_table (depth + 2) base₂ tb₂ (TableOk.shape okT) (LogAbs.keyed event.entries)))
+    fun v₃ ⟨⟨base₃, keeps₃⟩, T₃, tb₃, ok₃⟩ => ?_
   have quiet₃ : Quiet installKeys v₁ v₃ :=
     quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
   obtain ⟨E₃, rfl⟩ := base₃.map
   simp only [event.commit, Except.pure_eq_ok, Except.ok_bind]
-  refine Returns.bind (apply_committed_max depth base₃ k) fun v₄ ⟨base₄, quiet₄⟩ => ?_
+  refine Returns.bind (Returns.and (apply_committed_max depth base₃ k) (apply_committed2_table depth base₃ tb₃ ok₃ k))
+    fun v₄ ⟨⟨base₄, quiet₄⟩, T₄, tb₄, ok₄⟩ => ?_
   have quiet : Quiet installKeys v₁ v₄ :=
     quiet₃.trans (quiet₄.mono fun key h => by
       simp only [committedKeys, installKeys, List.mem_cons, List.not_mem_nil, or_false] at h ⊢
@@ -150,7 +158,8 @@ theorem start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
   have abs₄ : Abs v₄ ps₁ :=
     ⟨keep _ _ (by simp [installKeys]) view₁, keep _ _ (by simp [installKeys]) status₁, by simp [ps₁],
       ⟨Ll, base₄.log, event.entries⟩,
-      by rw [show ((max ps.commitNum k : Nat) : Int) = max (ps.commitNum : Int) k by omega]; exact base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h⟩
+      by rw [show ((max ps.commitNum k : Nat) : Int) = max (ps.commitNum : Int) k by omega]; exact base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h,
+      ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   have mem₄ : Mem ids p v₄ s₁ := by

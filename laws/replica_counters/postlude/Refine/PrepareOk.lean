@@ -14,14 +14,6 @@ namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
 variable {c : Vrr.Config}
 
-theorem lookup_mem {O : List (Term × Term)} {key v : Term} (found : Term.mapLookup O key = some v) :
-    ∃ e ∈ O, Term.compareExact (Term.fuel key e.1) key e.1 = .eq ∧ e.2 = v := by
-  simp only [Term.mapLookup, Option.map_eq_some_iff] at found
-  obtain ⟨e, hfind, rfl⟩ := found
-  refine ⟨e, List.mem_of_find?_eq_some hfind, ?_, rfl⟩
-  have := List.find?_some hfind
-  simpa [Term.equalExact_eq_decide] using this
-
 theorem mem_mapPut {k v : Term} : ∀ {O : List (Term × Term)} {kv : Term × Term},
     kv ∈ Term.mapPut k v O → kv ∈ O ∨ (kv.2 = v ∧ Term.compareExact (Term.fuel k kv.1) k kv.1 = .eq ∧
       (kv.1 = k ∨ ∃ e ∈ O, e.1 = kv.1))
@@ -148,7 +140,10 @@ theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : V
       · omega
       · exact h
     unfold «apply_committed_operations/2»
-    refine Returns.bind (apply_committed_any depth base K (by omega)) fun v₁ ⟨base₁, quiet₁⟩ => ?_
+    obtain ⟨T, Lt, tb, lb, okT⟩ := abs.table
+    rw [list_inj (bound_unique lb base.log)] at okT
+    refine Returns.bind (Returns.and (apply_committed_any depth base K (by omega))
+      (apply_committed_table depth base tb okT K _)) fun v₁ ⟨⟨base₁, quiet₁⟩, T₁, tb₁, ok₁⟩ => ?_
     let ps₁ : Vrr.ProcState Term := { s'.procs p with commitNum := K }
     let s₁ : Vrr.Sys c Term := ⟨Vrr.update s'.procs p ps₁, s'.msgs⟩
     have step₁ : Vrr.Step p s' s₁ :=
@@ -164,7 +159,7 @@ theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : V
     have abs₁ : Abs v₁ ps₁ :=
       ⟨keep _ _ (by simp [committedKeys]) abs.view, keep _ _ (by simp [committedKeys]) abs.status, abs.live,
         ⟨L, base₁.log, logAbs⟩, base₁.commit, fun h => by simp [ps₁, normal] at h,
-        fun h => by simp [ps₁, normal] at h⟩
+        fun h => by simp [ps₁, normal] at h, ⟨T₁, _, tb₁, base₁.log, ok₁⟩⟩
     have named₁ : Named (disp (depth + 2)) ids p v₁ := named.keep quiet₁.1
     have mem₁ : Mem ids p v₁ s₂ := (mem.keep quiet₁.1).mono (by rw [same₂]) fun _ h => List.mem_append_left _ h
     obtain ⟨X, effects₁, quietX⟩ := quiet₁.2 _ effects₀

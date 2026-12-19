@@ -9,7 +9,8 @@ public import Vrr.Safety
 /-! Every step of `Vsr.Replica` refines the model `Vrr`: from a reachable
 state of the model that the replica abstracts, the step's handler is a
 sequence of the model's steps of that replica, which sends every message the
-step sends. The slices are in the other files; here they are gathered, and the
+step sends. The abstraction includes the client table's agreement with the
+log, which every step therefore keeps. The slices are in the other files; here they are gathered, and the
 facts about messages that some of them take are discharged by the model's
 invariant (`Vrr.Inv`). -/
 
@@ -23,7 +24,7 @@ variable {c : Vrr.Config}
 one of the replica's timers. A client's REQUEST and GET-REQUEST-NUMBER are not
 messages of the model. -/
 inductive Handled (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (s : Vrr.Sys c Term) : Term → Prop where
-  | request {e client op : Term} {q : Int} : RequestEvent e client op q → Handled ids p s e
+  | request {e client op q : Term} : RequestEvent e client op q → Handled ids p s e
   | getRequestNumber {e : Term} :
       Bound "__struct__" e (.atom "Elixir.Vsr.Message.GetRequestNumber") → Handled ids p s e
   | prepare {e cmd : Term} {v n k : Nat} :
@@ -64,11 +65,10 @@ abstracts, refines the model: the model reaches, by steps of `p`, a state the
 new replica abstracts, in which every message the step sends is on the
 network. -/
 theorem step_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s : Vrr.Sys c Term} {r e r' effs : Term} {L : List Term} {C : Nat} {T : List (Term × Term)}
+    {s : Vrr.Sys c Term} {r e r' effs : Term} {L : List Term} {C : Nat}
     (reach : Vrr.Reachable s) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (named : Named (disp (depth + 2)) ids p r) (base : Base r L L.length (.integer C))
-    (effects : Bound "effects" r .nil) (bound : Bound "client_table" r (.map T)) (table : TableOk T L)
-    (event : Handled ids p s e)
+    (effects : Bound "effects" r .nil) (event : Handled ids p s e)
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
     ∃ s', Steps p s s' ∧ Vrr.Reachable s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs := by
   obtain ⟨VL, inv⟩ := Vrr.reachable_inv reach
@@ -76,7 +76,7 @@ theorem step_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     obtain ⟨s', steps, rest⟩ := h
     exact ⟨s', steps, steps.reachable reach, rest⟩
   cases event with
-  | request event => exact request_refines depth event named base effects bound table stepped s abs mem (by simp)
+  | request event => exact request_refines depth event named base effects stepped s abs mem (by simp)
   | getRequestNumber struct => exact get_request_number_refines depth struct effects stepped s abs mem (by simp)
   | prepare event sent =>
     obtain ⟨-, -, -, -, lt, -⟩ := inv.msg_inv _ sent

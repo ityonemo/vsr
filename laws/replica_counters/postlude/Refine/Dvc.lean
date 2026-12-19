@@ -221,10 +221,18 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
   have base₂ : Base v₂ Lb Lb.length (.integer ps.commitNum) := (base₁.put_log _).put
   have quiet₂ : Quiet installKeys v₁ v₂ :=
     (Quiet.put (by simp [installKeys])).trans (Quiet.put (by simp [installKeys]))
-  refine Returns.bind (rebuild_keeps (depth + 2) base₂ (by omega)) fun v₃ ⟨base₃, keeps₃⟩ => ?_
+  obtain ⟨T, Lt, tb, lb, okT⟩ := abs.table
+  have tb₂ : Bound "client_table" v₂ (.map T) := by
+    simp only [v₂, startedMap]
+    repeat (refine Bound.put ?_ (by decide))
+    exact tb
+  refine Returns.bind (Returns.and (rebuild_keeps (depth + 2) base₂ (by omega))
+    (rebuild_table (depth + 2) base₂ tb₂ (TableOk.shape okT) (LogAbs.keyed atb.entries)))
+    fun v₃ ⟨⟨base₃, keeps₃⟩, T₃, tb₃, ok₃⟩ => ?_
   have quiet₃ : Quiet installKeys v₁ v₃ :=
     quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
-  refine Returns.bind (apply_committed_max depth base₃ K) fun v₄ ⟨base₄, quiet₄⟩ => ?_
+  refine Returns.bind (Returns.and (apply_committed_max depth base₃ K) (apply_committed2_table depth base₃ tb₃ ok₃ K))
+    fun v₄ ⟨⟨base₄, quiet₄⟩, T₄, tb₄, ok₄⟩ => ?_
   have maxK : max (ps.commitNum : Int) (K : Int) = (K : Int) := Int.max_eq_right (Int.ofNat_le.mpr C_le)
   rw [maxK] at base₄
   have quiet : Quiet installKeys v₁ v₄ :=
@@ -264,7 +272,8 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
     exact named
   have abs₄ : Abs v₄ ps₁ :=
     ⟨keep _ _ (by simp [installKeys]) view₁, keep _ _ (by simp [installKeys]) status₁, by simp [ps₁],
-      ⟨Lb, base₄.log, atb.entries⟩, base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h⟩
+      ⟨Lb, base₄.log, atb.entries⟩, base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h,
+      ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   obtain ⟨-, ⟨O, oks, acked⟩, -⟩ := mem
