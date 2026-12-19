@@ -640,8 +640,9 @@ defmodule Vsr.Replica do
   end
 
   # §6.5: after a new log is installed, the client table keeps the results of
-  # executed requests, which every later log holds too, and records each
-  # request after the commit-number as not yet executed.
+  # executed requests, which every later log holds too, and records, for each
+  # client, the latest request in the log. A request whose result the table no
+  # longer holds is recorded as not executed, so a re-sent copy is dropped.
   defp rebuild_client_table(replica) do
     executed =
       replica.client_table
@@ -649,10 +650,7 @@ defmodule Vsr.Replica do
       |> Enum.filter(fn {_client_id, {_request_number, result}} -> result != :pending end)
       |> Map.new()
 
-    client_table =
-      replica.log
-      |> Enum.drop(replica.commit_number)
-      |> Enum.reduce(executed, &record_request(&2, &1))
+    client_table = Enum.reduce(replica.log, executed, &record_request(&2, &1))
 
     %{replica | client_table: client_table}
   end

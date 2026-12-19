@@ -97,9 +97,7 @@ theorem rebuild_keeps (depth : Nat) {v : Term} {L : List Term} {O C : Int}
     split <;> simp [Erlang.erlang.«/=/2»]
   obtain ⟨l, rfl⟩ := listed
   refine Returns.bind (map_new_map _ l) fun t mapped => ?_
-  simp only [base.log, base.commit, Except.pure_eq_ok, Except.ok_bind]
-  rw [drop_eq _ L C nonneg]
-  simp only [Except.ok_bind]
+  simp only [base.log, Except.pure_eq_ok, Except.ok_bind]
   refine Returns.bind (Q := IsMap) (reduce_list _ IsMap _ (fun x a holds => ?_) _ _ mapped) fun t' mapped' => ?_
   · obtain ⟨A, rfl⟩ := holds
     simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-rebuild_client_table/1-fun-1-/2».pure]

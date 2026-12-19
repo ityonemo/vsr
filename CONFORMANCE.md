@@ -191,7 +191,7 @@ how a replica responds to a protocol message.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Client table agrees with the log | **Corrected** | Every replica keeps the table. After a new log is installed it keeps the results of executed requests and records the requests after `commit_number` as not executed (F8). |
+| Client table agrees with the log | **Corrected** | Every replica keeps the table. After a new log is installed it keeps the results of executed requests and records, for each client, the latest request in the new log; one whose result the table no longer holds is recorded as not executed (F8, F30). |
 
 ### 6.6 Failed view changes
 
@@ -326,3 +326,4 @@ The laws found F1, F3 and F26. The rows marked **Corrected** were rewritten to t
 | F27 | fixed | 6.2 | A replica that joined a view change on another's START-VIEW-CHANGE did not count itself and needed `f + 1` others; with `n = 3` and the primary down the view change stalled. Found by isolating the unit tests from the live cluster. |
 | F28 | corrected | 8.1 | A client could not fetch its latest request number after a restart. |
 | F29 | corrected | 8 | The log and the rest of the durable state were written by separate callbacks (`log_append/2`, `log_replace/2`, `persist_state/2`), log first. A crash between them restarted a replica with a later view's log in its earlier view, and a primary could then send two PREPAREs for one op-number (SPECIFICATION.md §8; `lean/Vrr/TornWrite.lean`). Now one atomic write, `persist/4`. Also, Maelstrom's `log_replace/2` left entries past the new log's end on disk. |
+| F30 | corrected | 6.5 | After a new log was installed, the client table kept only executed results and the requests after `commit_number`. A client whose committed request had been followed by a pending one the new log lacked lost its record, and a delayed copy of the committed request was then run again. `rebuild_client_table/1` now replays the whole log. |

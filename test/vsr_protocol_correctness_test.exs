@@ -387,6 +387,67 @@ defmodule VsrProtocolCorrectnessTest do
       assert {1, {:executed, {:ok, 2}}} = table[:client_b]
     end
 
+    test "a new view keeps a client's committed request when its later one is dropped" do
+      # §6.5: after the view change the table still records request 1, the
+      # latest of the client in the new log, so a re-sent copy is not run again.
+      # The test process stands in for the primary and takes its PREPARE-OKs.
+      unique_id = System.unique_integer([:positive])
+      Process.register(self(), :"a_#{unique_id}")
+
+      {:ok, backup} =
+        Vsr.ListKv.start_link(
+          node_id: :"z_#{unique_id}",
+          cluster_size: 3,
+          replicas: [:"a_#{unique_id}", :"b_#{unique_id}"],
+          primary_inactivity_timeout: :infinity
+        )
+
+      first = %Prepare{
+        view: 0,
+        op_number: 1,
+        operation: {:write, "k", "v1"},
+        client_id: :client,
+        request_number: 1,
+        commit_number: 0
+      }
+
+      send(backup, {:"$vsr", first})
+      send(backup, {:"$vsr", %Commit{view: 0, commit_number: 1}})
+
+      send(
+        backup,
+        {:"$vsr",
+         %Prepare{
+           view: 0,
+           op_number: 2,
+           operation: {:write, "k", "v2"},
+           client_id: :client,
+           request_number: 2,
+           commit_number: 1
+         }}
+      )
+
+      assert {2, :pending} = VsrServer.dump(backup).client_table[:client]
+
+      committed = %LogEntry{
+        view: 0,
+        op_number: 1,
+        operation: {:write, "k", "v1"},
+        client_id: :client,
+        request_number: 1
+      }
+
+      send(
+        backup,
+        {:"$vsr", %StartView{view: 1, log: [committed], op_number: 1, commit_number: 1}}
+      )
+
+      state = VsrServer.dump(backup)
+      assert state.op_number == 1
+      assert {1, _} = state.client_table[:client]
+      GenServer.stop(backup)
+    end
+
     test "a backup ignores requests" do
       unique_id = System.unique_integer([:positive])
 
