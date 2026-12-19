@@ -12,7 +12,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 theorem mem_mapPut {k v : Term} : ∀ {O : List (Term × Term)} {kv : Term × Term},
     kv ∈ Term.mapPut k v O → kv ∈ O ∨ (kv.2 = v ∧ Term.compareExact (Term.fuel k kv.1) k kv.1 = .eq ∧
@@ -49,22 +49,22 @@ theorem ids_of_exact {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Re
 
 /-- Remembering the acknowledgements `O'` of the view. -/
 theorem PostAt.put_oks {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : Vrr.Sys c Term}
-    {E : List (Term × Term)} (post : PostAt ids p s s' (.map E)) {O' : List (Term × Term)}
+    {E : List (Term × Term)} (post : PostAt ids p r₀ s s' (.map E)) {O' : List (Term × Term)}
     (acked : ∀ kv ∈ O', ∃ (q : Vrr.Replica c) (n : Nat),
       kv = (ids q, .integer n) ∧ q ≠ p ∧ .prepareOk (s'.procs p).viewNum n q.val ∈ s'.msgs) :
-    PostAt ids p s s' (.map (Term.mapPut (.atom "prepare_oks") (.map O') E)) := by
-  obtain ⟨steps, abs, ⟨⟨Q, svcs, nodup, sent⟩, -, ⟨D, dvcs, held⟩⟩, L, effects, ok⟩ := post
+    PostAt ids p r₀ s s' (.map (Term.mapPut (.atom "prepare_oks") (.map O') E)) := by
+  obtain ⟨steps, abs, ⟨⟨Q, svcs, nodup, sent⟩, -, ⟨D, dvcs, held⟩⟩, fixed, L, effects, ok⟩ := post
   exact ⟨steps, abs.put _, ⟨⟨Q, svcs.put (by decide), nodup, sent⟩, ⟨O', Bound.put_same, acked⟩,
-    ⟨D, dvcs.put (by decide), held⟩⟩, L, effects.put (by decide), ok⟩
+    ⟨D, dvcs.put (by decide), held⟩⟩, fixed.put _, L, effects.put (by decide), ok⟩
 
 open Elixir.Vsr.Replica in
 /-- Recording a PREPARE-OK for op `n` from backup `q` (§5.4). -/
 theorem record_ok_post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p q : Vrr.Replica c}
     {s s' : Vrr.Sys c Term} {E : List (Term × Term)} {L : List Term} {C : Term}
-    (post : PostAt ids p s s' (.map E)) (named : Named d ids p (.map E)) (base : Base (.map E) L L.length C)
+    (post : PostAt ids p r₀ s s' (.map E)) (named : Named d ids p (.map E)) (base : Base (.map E) L L.length C)
     {e : Term} {n : Nat} (replica : Bound "replica" e (ids q)) (opn : Bound "op_number" e (.integer n))
     (ne : q ≠ p) (sent : .prepareOk (s'.procs p).viewNum n q.val ∈ s'.msgs) :
-    Returns (fun v => PostAt ids p s s' v ∧ Named d ids p v ∧ Base v L L.length C)
+    Returns (fun v => PostAt ids p r₀ s s' v ∧ Named d ids p v ∧ Base v L L.length C)
       («record_prepare_ok/2» (.map E) e) := by
   obtain ⟨O, oks, acked⟩ := post.2.2.1.oks
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons replica
@@ -113,11 +113,11 @@ open Elixir.Vsr.Replica in
 primary commits up to it (`commitOps`) and sends COMMIT (`sendCommit`) (§5.4). -/
 theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {s s' : Vrr.Sys c Term} {E : List (Term × Term)} {L : List Term}
-    (post : PostAt ids p s s' (.map E)) (named : Named (disp (depth + 2)) ids p (.map E))
+    (post : PostAt ids p r₀ s s' (.map E)) (named : Named (disp (depth + 2)) ids p (.map E))
     (base : Base (.map E) L L.length (.integer (s'.procs p).commitNum))
     (normal : (s'.procs p).status = .normal) (primary : Vrr.primary c (s'.procs p).viewNum = p) :
-    Returns (Post ids p s) («commit_prepared/1» (disp (depth + 2)) (.map E)) := by
-  obtain ⟨steps, abs, mem, X₀, effects₀, sends₀⟩ := post
+    Returns (Post ids p r₀ s) («commit_prepared/1» (disp (depth + 2)) (.map E)) := by
+  obtain ⟨steps, abs, mem, fixed₀, X₀, effects₀, sends₀⟩ := post
   obtain ⟨O, oks, acked⟩ := mem.oks
   obtain ⟨L', log', logAbs⟩ := abs.log
   have hL : L = L' := list_inj (bound_unique base.log log')
@@ -159,12 +159,12 @@ theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : V
     have abs₁ : Abs v₁ ps₁ :=
       ⟨keep _ _ (by simp [committedKeys]) abs.view, keep _ _ (by simp [committedKeys]) abs.status, abs.live,
         ⟨L, base₁.log, logAbs⟩, base₁.commit, fun h => by simp [ps₁, normal] at h,
-        fun h => by simp [ps₁, normal] at h, ⟨T₁, _, tb₁, base₁.log, ok₁⟩⟩
+        fun h => by simp [ps₁, normal] at h, op_bound base₁.op logAbs rfl, ⟨T₁, _, tb₁, base₁.log, ok₁⟩⟩
     have named₁ : Named (disp (depth + 2)) ids p v₁ := named.keep quiet₁.1
     have mem₁ : Mem ids p v₁ s₂ := (mem.keep quiet₁.1).mono (by rw [same₂]) fun _ h => List.mem_append_left _ h
     obtain ⟨X, effects₁, quietX⟩ := quiet₁.2 _ effects₀
-    have post₂ : PostAt ids p s s₂ v₁ :=
-      ⟨Steps.snoc (Steps.snoc steps step₁) step₂, by rw [same₂]; exact abs₁, mem₁, _, effects₁,
+    have post₂ : PostAt ids p r₀ s s₂ v₁ :=
+      ⟨Steps.snoc (Steps.snoc steps step₁) step₂, by rw [same₂]; exact abs₁, mem₁, fixed₀.keep quiet₁.1, _, effects₁,
         (sends₀.mono fun _ h => List.mem_append_left _ h).quiet quietX⟩
     obtain ⟨E₁, rfl⟩ := base₁.map
     simp only [abs₁.view, Except.pure_eq_ok, Except.ok_bind]
@@ -174,7 +174,7 @@ theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : V
       simp [Bound, Term.getMapKeys_map, Term.mapLookup, ps₁]
   · have : ¬ ((s'.procs p).commitNum : Int) < K := by omega
     simp only [this, ↓reduceIte, Term.false, Except.ok_bind, Except.pure_eq_ok, Returns_ok]
-    exact ⟨s', steps, abs, mem, X₀, effects₀, sends₀⟩
+    exact ⟨s', steps, abs, mem, fixed₀, X₀, effects₀, sends₀⟩
 
 theorem ne_ids {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
     (named : Named d ids p r) (q q' : Vrr.Replica c) :
@@ -207,7 +207,7 @@ theorem prepare_ok_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.
     (event : PrepareOkEvent ids e v n q) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) (sent : .prepareOk v n q.val ∈ s.msgs) :
-    Returns (Post ids p s) («prepare_ok_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («prepare_ok_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   unfold «prepare_ok_impl/2»
@@ -230,7 +230,7 @@ theorem prepare_ok_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.
     ne_ids named, Except.ok_bind]
   by_cases go : p = Vrr.primary c (s.procs p).viewNum ∧ q ≠ p
   · simp only [decide_eq_true go.1, decide_eq_true go.2, boolTerm, Except.andAlso_true, Except.ok_bind]
-    refine Returns.bind (record_ok_post (PostAt.start abs mem effects) named base event.replica event.op go.2 sent)
+    refine Returns.bind (record_ok_post (PostAt.start (r₀ := .map E) abs mem effects) named base event.replica event.op go.2 sent)
       fun v₁ ⟨post₁, named₁, base₁⟩ => ?_
     obtain ⟨E₁, rfl⟩ := base₁.map
     exact commit_prepared_post depth post₁ named₁ base₁ normal go.1.symm

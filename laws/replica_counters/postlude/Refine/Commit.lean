@@ -33,7 +33,7 @@ theorem normal_message_view_eq {r : Term} {ps : Vrr.ProcState Term} (abs : Abs r
     · have : v = ps.viewNum := by omega
       simp [a, b, this]
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 open Elixir.Vsr.Replica in
 theorem primary?_eq {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
@@ -66,9 +66,9 @@ theorem reset_timer_eq {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.
 open Elixir.Vsr.Replica in
 /-- GET-STATE `w, n` from `p` to `q`, sent unless `q` is `p`. -/
 theorem send_get_state_post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p q : Vrr.Replica c}
-    {s s' : Vrr.Sys c Term} {v : Term} {w n : Nat} (post : PostAt ids p s s' v) (named : Named d ids p v)
+    {s s' : Vrr.Sys c Term} {v : Term} {w n : Nat} (post : PostAt ids p r₀ s s' v) (named : Named d ids p v)
     (view : Bound "view_number" v (.integer w)) (mem : q ≠ p → .getState w n p.val ∈ s'.msgs) :
-    Returns (PostAt ids p s s') («send_get_state/3» v (.integer n) (ids q)) := by
+    Returns (PostAt ids p r₀ s s') («send_get_state/3» v (.integer n) (ids q)) := by
   obtain ⟨E, rfl⟩ := post.2.1.map
   unfold «send_get_state/3»
   simp only [named.self, named.exact, view, Except.pure_eq_ok, Except.ok_bind]
@@ -166,7 +166,8 @@ theorem enter_abs {E : List (Term × Term)} {ps : Vrr.ProcState Term} (abs : Abs
   obtain ⟨T, Lt, table, logt, ok⟩ := abs.table
   have view := abs.view
   have commit := abs.commit
-  refine ⟨?_, ?_, by simp [entered], ⟨L', ?_, logAbs⟩, ?_, fun _ => ?_, fun _ => ?_, ⟨T, Lt, ?_, ?_, ok⟩⟩ <;>
+  have op := abs.op
+  refine ⟨?_, ?_, by simp [entered], ⟨L', ?_, logAbs⟩, ?_, fun _ => ?_, fun _ => ?_, ?_, ⟨T, Lt, ?_, ?_, ok⟩⟩ <;>
     simp only [enterMap, entered, statusTerm, boolTerm] <;> puts
 
 theorem enter_named {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {E : List (Term × Term)}
@@ -174,6 +175,12 @@ theorem enter_named {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Rep
   simp only [enterMap]
   iterate 7 refine Named.put _ ?_
   exact named
+
+theorem enter_fixed {r₀ : Term} {E : List (Term × Term)} (fixed : Fixed r₀ (.map E)) (w lnv : Term) :
+    Fixed r₀ (.map (enterMap E w lnv)) := by
+  simp only [enterMap]
+  iterate 7 refine Fixed.put _ ?_
+  exact fixed
 
 theorem enter_effects {E : List (Term × Term)} {L : List Term} (effects : Bound "effects" (.map E) (Term.list L))
     (w lnv : Term) : Bound "effects" (.map (enterMap E w lnv)) (Term.list L) := by
@@ -212,12 +219,6 @@ theorem enter_view_eq {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.R
   rw [reset_timer_eq named' abs' effects', Returns_ok]
   exact ⟨_, by simp [timerEffect, entered], rfl⟩
 
-theorem LogAbs.length : ∀ {n : Nat} {L cmds : List Term}, LogAbs n L cmds → L.length = cmds.length
-  | _, [], [], _ => rfl
-  | _, _ :: _, _ :: _, h => by simp [LogAbs.length h.2]
-  | _, [], _ :: _, h => h.elim
-  | _, _ :: _, [], h => h.elim
-
 /-- The event COMMIT `v, k`. -/
 structure CommitEvent (e : Term) (v k : Nat) : Prop where
   struct : Bound "__struct__" e (.atom "Elixir.Vsr.Message.Commit")
@@ -225,8 +226,9 @@ structure CommitEvent (e : Term) (v k : Nat) : Prop where
   commit : Bound "commit_number" e (.integer k)
 
 theorem PostAt.start {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.Sys c Term} {r : Term}
-    (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil) : PostAt ids p s s r :=
-  ⟨.refl, abs, mem, [], effects, SendsOk.nil _ _⟩
+    (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil)
+    (fixed : Fixed r₀ r := by exact Fixed.refl _) : PostAt ids p r₀ s s r :=
+  ⟨.refl, abs, mem, fixed, [], effects, SendsOk.nil _ _⟩
 
 open Elixir.Vsr.Replica in
 theorem primary_eq {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
@@ -247,7 +249,7 @@ theorem later_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Repli
     (abs : Abs (.map E) (s.procs p)) (mem : Mem ids p (.map E) s) (effects : Bound "effects" (.map E) .nil)
     (normal : (s.procs p).status = .normal) (later : (s.procs p).viewNum < v) (sent : M ∈ s.msgs)
     (hM : Vrr.normalMsgView M = some v) :
-    Returns (Post ids p s) («start_state_transfer/3» (disp (depth + 2)) (.map E) (.integer v) (ids q)) := by
+    Returns (Post ids p (.map E) s) («start_state_transfer/3» (disp (depth + 2)) (.map E) (.integer v) (ids q)) := by
   have effects0 : Bound "effects" (.map E) (Term.list []) := effects
   unfold «start_state_transfer/3»
   refine Returns.bind (enter_view_eq named abs effects0 v) fun v₁ ⟨lnv, same, hlnv⟩ => ?_
@@ -273,12 +275,12 @@ theorem later_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Repli
     Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <|
       Or.inl ⟨normal, M, v, sent, hM, later, rfl, rfl⟩
   have same : s₁.procs p = entered (s.procs p) v := by simp [s₁, Vrr.update, entered, normal]
-  have post₁ : PostAt ids p s s₁ (.map (Term.mapPut (.atom "effects")
+  have post₁ : PostAt ids p (.map E) s s₁ (.map (Term.mapPut (.atom "effects")
       (Term.list [.atom "restart_primary_inactivity_timer"])
       (enterMap E (.integer v) (.integer ↑(entered (s.procs p) v).lastNormalView)))) :=
     ⟨.step step .refl, by rw [same]; exact abs₁,
       Mem.empty _ (by simp only [enterMap]; puts) (by simp only [enterMap]; puts) (by simp only [enterMap]; puts),
-      _, Bound.put_same,
+      (enter_fixed (Fixed.refl _) _ _).put _, _, Bound.put_same,
       (SendsOk.nil _ _).other fun to m h => by simp at h⟩
   refine (send_get_state_post (q := q) post₁ named₁ (abs₁.view : Bound _ _ (.integer ↑v)) fun _ => ?_).mono
     fun _ h => h.post
@@ -290,7 +292,7 @@ theorem commit_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replic
     (event : CommitEvent e v k) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer C)) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) (sent : .commit v k ∈ s.msgs) :
-    Returns (Post ids p s) («commit_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («commit_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   unfold «commit_impl/2»
@@ -329,7 +331,7 @@ theorem commit_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replic
     simp only [yes, boolTerm, Except.ok_bind, member, Except.guard_ok]
     split
     · rename_i h; simp at h
-    · simp only [Returns_ok]; exact ⟨s, .refl, abs_h, mem.put _, _, effects_h, sends_h⟩
+    · simp only [Returns_ok]; exact ⟨s, .refl, abs_h, mem.put _, (Fixed.refl _).put _, _, effects_h, sends_h⟩
   · have no : decide (p = Vrr.primary c (s.procs p).viewNum) = false := decide_eq_false pr
     have member : (Term.atom "false").isMember [Term.atom "false", Term.atom "nil"] = .atom "true" := by rfl
     simp only [no, boolTerm, Except.ok_bind, member, Except.guard_ok, Term.true]
@@ -340,7 +342,7 @@ theorem commit_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replic
       Erlang.erlang.«>/2_integers»]
     by_cases small : (k : Int) ≤ (s.procs p).commitNum
     · simp only [small, ↓reduceIte, Term.true, Returns_ok]
-      exact ⟨s, .refl, abs_h, mem.put _, _, effects_h, sends_h⟩
+      exact ⟨s, .refl, abs_h, mem.put _, (Fixed.refl _).put _, _, effects_h, sends_h⟩
     simp only [small, ↓reduceIte, Term.false]
     obtain ⟨L', log', logAbs⟩ := abs.log
     have hL : L = L' := list_inj (bound_unique base.log log')
@@ -355,8 +357,8 @@ theorem commit_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replic
       have step : Vrr.Step p s s₁ :=
         Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <|
           Or.inr <| Or.inl ⟨normal, rfl, rfl⟩
-      have post₁ : PostAt ids p s s₁ _ :=
-        ⟨.step step .refl, abs_h, (mem.put _).mono rfl fun M h => List.mem_append_left _ h, _, effects_h,
+      have post₁ : PostAt ids p (.map E) s s₁ _ :=
+        ⟨.step step .refl, abs_h, (mem.put _).mono rfl fun M h => List.mem_append_left _ h, (Fixed.refl _).put _, _, effects_h,
           sends_h.mono fun M h => List.mem_append_left _ h⟩
       have n_eq : ((L.length : Int)) = (((s.procs p).log.length : Nat) : Int) := by rw [hlen]
       rw [n_eq]
@@ -385,15 +387,16 @@ theorem commit_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replic
         Bound k' (.map (Term.mapPut (.atom "effects") (Term.list [timerEffect p (s.procs p)]) E)) x →
         Bound k' v' x := fun k' x mem ne h => keeps k' (by
           simp only [absKeys, List.mem_cons, List.not_mem_nil, or_false] at mem
-          rcases mem with (rfl | rfl | rfl | rfl | rfl | rfl | rfl) | rfl <;> simp_all) x h
-    refine ⟨s₁, .step step .refl, ?_, ((mem.put _).keep keeps).mono (by rw [same]) fun _ h => h, _,
-      keep _ _ (by simp) (by decide) effects_h, sends_h⟩
+          rcases mem with (rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl) | rfl <;> simp_all) x h
+    refine ⟨s₁, .step step .refl, ?_, ((mem.put _).keep keeps).mono (by rw [same]) fun _ h => h,
+      ((Fixed.refl _).put _).keep keeps, _, keep _ _ (by simp) (by decide) effects_h, sends_h⟩
     rw [same]
     obtain ⟨L₂, log₂, logAbs₂⟩ := abs_h.log
     exact ⟨keep _ _ (by simp [absKeys]) (by decide) abs_h.view, keep _ _ (by simp [absKeys]) (by decide) abs_h.status,
       abs.live, ⟨L₂, keep _ _ (by simp [absKeys]) (by decide) log₂, logAbs₂⟩, base'.commit,
       fun vc => keep _ _ (by simp [absKeys]) (by decide) (abs_h.lnv vc),
-      fun vc => keep _ _ (by simp [absKeys]) (by decide) (abs_h.dvc vc), ⟨T', _, tb', base'.log, ok'⟩⟩
+      fun vc => keep _ _ (by simp [absKeys]) (by decide) (abs_h.dvc vc),
+      keep _ _ (by simp [absKeys]) (by decide) abs_h.op, ⟨T', _, tb', base'.log, ok'⟩⟩
 
 open Elixir.Vsr.Replica in
 theorem route_commit (depth : Nat) {r e : Term} {v k : Nat} (event : CommitEvent e v k) :

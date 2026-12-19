@@ -11,7 +11,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 theorem LogAbs.mem : ∀ {m : Nat} {L cmds : List Term} {cmd : Term}, LogAbs m L cmds → cmd ∈ cmds →
     ∃ n e, e ∈ L ∧ Entry n e cmd
@@ -73,7 +73,7 @@ theorem new_request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.R
     (mem : Mem ids p (.map E) s) (effects : Bound "effects" (.map E) .nil)
     (normal : (s.procs p).status = .normal) (primary : p = Vrr.primary c (s.procs p).viewNum)
     (new : Term.tuple #[client, q, op] ∉ (s.procs p).log) :
-    Returns (Post ids p s) («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := by
+    Returns (Post ids p (.map E) s) («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := by
   obtain ⟨L', log', logAbs⟩ := abs.log
   have hL : L = L' := list_inj (bound_unique base.log log')
   subst hL
@@ -105,17 +105,19 @@ theorem new_request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.R
   have same : s₁.procs p = ps₁ := by simp [s₁, Vrr.update]
   have keep : ∀ key x, key ∉ appendKeys → Bound key (.map E) x → Bound key v₁ x :=
     fun key x hk h => keeps₁ key hk x h
+  have logAbs₁ : LogAbs 1 (L ++ [entry]) ps₁.log := LogAbs.append logAbs (by rw [Nat.add_comm]; exact ⟨entryAbs, trivial⟩)
   have abs₁ : Abs v₁ ps₁ :=
     ⟨keep _ _ (by simp [appendKeys]) abs.view, keep _ _ (by simp [appendKeys]) abs.status, abs.live,
-      ⟨L ++ [entry], base₁.log, LogAbs.append logAbs (by rw [Nat.add_comm]; exact ⟨entryAbs, trivial⟩)⟩,
+      ⟨L ++ [entry], base₁.log, logAbs₁⟩,
       base₁.commit, fun h => by simp [ps₁, ps, normal] at h, fun h => by simp [ps₁, ps, normal] at h,
-      ⟨T₁, _, tb₁, base₁.log, ok₁⟩⟩
+      op_bound base₁.op logAbs₁ (by simp), ⟨T₁, _, tb₁, base₁.log, ok₁⟩⟩
   have named₁ : Named (disp (depth + 2)) ids p v₁ := named.keep keeps₁ (by simp [appendKeys])
     (by simp [appendKeys]) (by simp [appendKeys])
   have mem₁ : Mem ids p v₁ s₁ := (mem.keep keeps₁ (by simp [memKeys, appendKeys])).mono
     (by rw [same]) fun _ h => List.mem_append_left _ h
-  have post₁ : PostAt ids p s s₁ v₁ :=
-    ⟨.step step .refl, by rw [same]; exact abs₁, mem₁, [], keep _ _ (by simp [appendKeys]) effects,
+  have post₁ : PostAt ids p (.map E) s s₁ v₁ :=
+    ⟨.step step .refl, by rw [same]; exact abs₁, mem₁, (Fixed.refl _).keep keeps₁ (by simp [appendKeys, fixedKeys]),
+      [], keep _ _ (by simp [appendKeys]) effects,
       SendsOk.nil _ _⟩
   have len₁ : ((L ++ [entry]).length : Int) = (L.length : Int) + 1 := by simp
   obtain ⟨E₁, rfl⟩ := base₁.map
@@ -142,7 +144,7 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     (event : RequestEvent e client op q) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) (bound : Bound "client_table" r (.map T)) (table : TableOk T L) :
-    Returns (Post ids p s) («request_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («request_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   unfold «request_impl/2»
@@ -164,9 +166,9 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   subst hL
   have newPost : (Term.mapLookup T client = none ∨ ∃ rec res : Term,
       Term.mapLookup T client = some (.tuple #[rec, res]) ∧ Erlang.erlang.«</2» rec q = .ok Term.true) →
-      Returns (Post ids p s) («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := fun later =>
+      Returns (Post ids p (.map E) s) («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := fun later =>
     new_request_post depth event named base abs mem effects np.1 np.2 (fresh table logAbs later)
-  have unchanged : Returns (Post ids p s) (.ok (.map E)) := by
+  have unchanged : Returns (Post ids p (.map E) s) (.ok (.map E)) := by
     simp only [Returns_ok]; exact ⟨s, PostAt.start abs mem effects⟩
   cases found : Term.mapLookup T client with
   | none =>

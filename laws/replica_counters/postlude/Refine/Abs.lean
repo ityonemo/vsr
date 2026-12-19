@@ -72,6 +72,8 @@ structure Abs (r : Term) (ps : Vrr.ProcState Term) : Prop where
   commit : Bound "commit_number" r (.integer ps.commitNum)
   lnv : ps.status = .viewChange → Bound "last_normal_view" r (.integer ps.lastNormalView)
   dvc : ps.status = .viewChange → Bound "do_view_change_sent" r (boolTerm ps.dvcSent)
+  /-- Not of the model: the op-number is the log's length. -/
+  op : Bound "op_number" r (.integer ps.log.length)
   /-- Not of the model: the client table agrees with the log (§6.5). -/
   table : ∃ T L, Bound "client_table" r (.map T) ∧ Bound "log" r (Term.list L) ∧ TableOk T L
 
@@ -168,6 +170,31 @@ theorem Named.primary_for_view {d : Dispatcher} {ids : Vrr.Replica c → Term} {
   simp only [named.self, bound, Except.pure_eq_ok, Except.ok_bind]
   exact primary v
 
+/-- The keys no step changes: what the replica is, and whom it replicates
+with. -/
+def fixedKeys : List String := ["__struct__", "module", "node_id", "cluster_size", "replicas"]
+
+/-- `v` binds the fixed keys as `r₀` does. -/
+def Fixed (r₀ v : Term) : Prop := ∀ k ∈ fixedKeys, ∀ x, Bound k r₀ x → Bound k v x
+
+theorem Fixed.refl (r : Term) : Fixed r r := fun _ _ _ h => h
+
+theorem Fixed.put {r₀ : Term} {E : List (Term × Term)} {k : String} (y : Term) (fixed : Fixed r₀ (.map E))
+    (other : k ∉ fixedKeys := by decide) : Fixed r₀ (.map (Term.mapPut (.atom k) y E)) :=
+  fun k' hk x h => (fixed k' hk x h).put fun same => other (same ▸ hk)
+
+theorem Fixed.keep {r₀ v v' : Term} {ks : List String} (fixed : Fixed r₀ v) (keeps : Keeps ks v v')
+    (apart : ∀ k ∈ fixedKeys, k ∉ ks := by decide) : Fixed r₀ v' :=
+  fun k hk x h => keeps k (apart k hk) x (fixed k hk x h)
+
+/-- A replica that binds the fixed keys as `r` does names the others as `r`
+does. -/
+theorem Named.of_fixed {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r r' : Term}
+    (named : Named d ids p r) (fixed : Fixed r r') : Named d ids p r' := by
+  obtain ⟨R, bound, primary⟩ := named.others
+  exact ⟨fixed _ (by simp [fixedKeys]) _ named.self, named.distinct, named.exact,
+    fixed _ (by simp [fixedKeys]) _ named.size, R, fixed _ (by simp [fixedKeys]) _ bound, primary⟩
+
 /-- The step of `r` on the event `e`, returning `r'` and the effects `effs`,
 refines the model: from any system with `p` in a state of `r` and the
 messages `known` in its network, model steps of `p` reach a state of `r'`
@@ -175,7 +202,7 @@ and send every modelled message of `effs`. -/
 def Refines (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (known : List (Vrr.Msg Term))
     (r r' effs : Term) : Prop :=
   ∀ s : Vrr.Sys c Term, Abs r (s.procs p) → Mem ids p r s → (∀ M ∈ known, M ∈ s.msgs) →
-    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs
+    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs ∧ Fixed r r' ∧ Bound "effects" r' .nil
 
 def memKeys : List String := ["start_view_changes", "prepare_oks", "do_view_changes"]
 
@@ -210,7 +237,8 @@ theorem Mem.empty {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term} 
   ⟨⟨[], svcs, List.nodup_nil, by simp⟩, ⟨[], oks, by simp⟩, ⟨[], dvcs, by simp⟩⟩
 
 def absKeys : List String :=
-  ["view_number", "status", "log", "commit_number", "last_normal_view", "do_view_change_sent", "client_table"]
+  ["view_number", "status", "log", "commit_number", "last_normal_view", "do_view_change_sent", "client_table",
+    "op_number"]
 
 theorem Abs.put {E : List (Term × Term)} {ps : Vrr.ProcState Term} {k : String} (y : Term)
     (abs : Abs (.map E) ps) (other : k ∉ absKeys := by decide) :
@@ -221,7 +249,7 @@ theorem Abs.put {E : List (Term × Term)} {ps : Vrr.ProcState Term} {k : String}
   exact ⟨abs.view.put other.1, abs.status.put other.2.1, abs.live,
     ⟨L, log.put other.2.2.1, logAbs⟩, abs.commit.put other.2.2.2.1,
     fun vc => (abs.lnv vc).put other.2.2.2.2.1, fun vc => (abs.dvc vc).put other.2.2.2.2.2.1,
-    ⟨T, L', table.put other.2.2.2.2.2.2, log'.put other.2.2.1, ok⟩⟩
+    abs.op.put other.2.2.2.2.2.2.2, ⟨T, L', table.put other.2.2.2.2.2.2.1, log'.put other.2.2.1, ok⟩⟩
 
 /-- Putting a key other than the client table and the log keeps the table's
 agreement with the log. -/

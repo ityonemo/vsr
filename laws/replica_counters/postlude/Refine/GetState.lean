@@ -10,7 +10,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 theorem filter_list_eq (d : Dispatcher) (f : Term) (b : Term → Bool) :
     ∀ l : List Term, (∀ x ∈ l, d.pure f #[x] = .ok (boolTerm (b x))) →
@@ -87,7 +87,7 @@ theorem get_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.R
     (event : GetStateEvent ids e v n q) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer C)) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) (sent : .getState v n q.val ∈ s.msgs) :
-    Returns (Post ids p s) («get_state_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («get_state_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   obtain ⟨L', log', logAbs⟩ := abs.log
@@ -134,8 +134,9 @@ theorem get_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.R
   have step : Vrr.Step p s s₁ :=
     Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <|
       Or.inr <| Or.inr <| Or.inl ⟨normal, n, q.val, sent, fun h => ne (Fin.ext h), by omega, rfl, rfl⟩
-  have post₁ : PostAt ids p s s₁ (.map E) :=
-    ⟨.step step .refl, abs, mem.mono rfl fun _ h => List.mem_append_left _ h, [], effects, SendsOk.nil _ _⟩
+  have post₁ : PostAt ids p (.map E) s s₁ (.map E) :=
+    ⟨.step step .refl, abs, mem.mono rfl fun _ h => List.mem_append_left _ h, Fixed.refl _, [], effects,
+      SendsOk.nil _ _⟩
   unfold «send_to/3»
   refine Returns.bind (emit_persist_post post₁) fun v' post' => ?_
   refine (emit_send (M := M) post' ?_ (by simp [s₁])).mono fun _ h => h.post

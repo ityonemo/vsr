@@ -300,4 +300,15 @@ theorem LogAbs.keyed : ∀ {m : Nat} {L cmds : List Term}, LogAbs m L cmds → �
     · exact LogAbs.keyed rest e' h
   | _, _ :: _, [], abs, _, _ => abs.elim
 
+theorem LogAbs.length : ∀ {n : Nat} {L cmds : List Term}, LogAbs n L cmds → L.length = cmds.length
+  | _, [], [], _ => rfl
+  | _, _ :: _, _ :: _, h => by simp [LogAbs.length h.2]
+  | _, [], _ :: _, h => h.elim
+  | _, _ :: _, [], h => h.elim
+
+/-- The op-number of a log abstracted as `cmds` is `cmds`'s length. -/
+theorem op_bound {v : Term} {L cmds : List Term} {m : Nat} {O : Int} (op : Bound "op_number" v (.integer O))
+    (logAbs : LogAbs m L cmds) (length : O = L.length) : Bound "op_number" v (.integer cmds.length) := by
+  rw [← logAbs.length, ← length]; exact op
+
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

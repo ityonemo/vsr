@@ -12,7 +12,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 open Elixir.Vsr.Replica in
 theorem normal_primary?_eq {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
@@ -31,14 +31,14 @@ open Elixir.Vsr.Replica in
 whatever its destination. -/
 theorem broadcast_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {s s' : Vrr.Sys c Term} {v m : Term} {M : Vrr.Msg Term} {L : List Term} {O : Int} {C : Term}
-    (post : PostAt ids p s s' v) (base : Base v L O C) (abs : ∀ to, MsgAbs ids to m M) (sent : M ∈ s'.msgs) :
-    Returns (PostAt ids p s s') («broadcast/2» (disp depth) v m) := by
+    (post : PostAt ids p r₀ s s' v) (base : Base v L O C) (abs : ∀ to, MsgAbs ids to m M) (sent : M ∈ s'.msgs) :
+    Returns (PostAt ids p r₀ s s') («broadcast/2» (disp depth) v m) := by
   obtain ⟨R, Ms, replicas, set⟩ := base.replicas
   obtain ⟨keys, keys_eq⟩ := mapset_to_list (disp depth) set
   unfold «broadcast/2»
   simp only [replicas, Except.pure_eq_ok, Except.ok_bind, keys_eq]
   refine Returns.bind (emit_persist_post post) fun v' post' => ?_
-  refine reduce_list _ (PostAt ids p s s') _ (fun x a holds => ?_) keys v' post'
+  refine reduce_list _ (PostAt ids p r₀ s s') _ (fun x a holds => ?_) keys v' post'
   simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-broadcast/2-fun-0-/2».pure]
   unfold «-broadcast/2-fun-0-/3»
   exact emit_send holds (abs x) sent
@@ -46,7 +46,7 @@ theorem broadcast_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
 open Elixir.Vsr.Replica in
 theorem get_request_number_post {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.Sys c Term}
     {r e : Term} (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil) :
-    Returns (Post ids p s) («get_request_number_impl/2» e r) := by
+    Returns (Post ids p r s) («get_request_number_impl/2» e r) := by
   have post := PostAt.start (ids := ids) abs mem effects
   obtain ⟨E, rfl⟩ := abs.map
   unfold «get_request_number_impl/2»
@@ -65,7 +65,7 @@ open Elixir.Vsr.Replica in
 theorem heartbeat_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.Sys c Term}
     {r : Term} {L : List Term} {O : Int} {C : Term} (named : Named (disp depth) ids p r)
     (base : Base r L O C) (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil) :
-    Returns (Post ids p s) («heartbeat_tick_impl/1» (disp depth) r) := by
+    Returns (Post ids p r s) («heartbeat_tick_impl/1» (disp depth) r) := by
   unfold «heartbeat_tick_impl/1»
   rw [normal_primary?_eq named abs, Except.ok_bind]
   by_cases np : (s.procs p).status = .normal ∧ p = Vrr.primary c (s.procs p).viewNum
@@ -78,8 +78,9 @@ theorem heartbeat_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
     simp only [abs.view, abs.commit, Except.pure_eq_ok, Except.ok_bind]
     let s₁ : Vrr.Sys c Term := ⟨s.procs, s.msgs ++ [.commit (s.procs p).viewNum (s.procs p).commitNum]⟩
     have step : Vrr.Step p s s₁ := Or.inr <| Or.inl ⟨np.1, np.2.symm, rfl, rfl⟩
-    have post₁ : PostAt ids p s s₁ (.map E) :=
-      ⟨.step step .refl, abs, mem.mono rfl fun _ h => List.mem_append_left _ h, [], effects, SendsOk.nil _ _⟩
+    have post₁ : PostAt ids p (.map E) s s₁ (.map E) :=
+      ⟨.step step .refl, abs, mem.mono rfl fun _ h => List.mem_append_left _ h, Fixed.refl _, [], effects,
+        SendsOk.nil _ _⟩
     refine Returns.bind (broadcast_post depth post₁ base (M := .commit (s.procs p).viewNum (s.procs p).commitNum)
       (fun to => ?_) (by simp [s₁])) fun v' post' => ?_
     · refine Or.inr (Or.inr (Or.inl ⟨_, _, ?_, ?_, ?_, rfl⟩)) <;>

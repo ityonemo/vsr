@@ -11,7 +11,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 theorem Named.keep {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {v v' : Term}
     {ks : List String} (named : Named d ids p v) (keeps : Keeps ks v v')
@@ -22,22 +22,22 @@ theorem Named.keep {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Repl
 
 open Elixir.Vsr.Replica in
 theorem reset_timer_post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s s' : Vrr.Sys c Term} {v : Term} (post : PostAt ids p s s' v) (named : Named d ids p v) :
-    Returns (PostAt ids p s s') («reset_primary_inactivity_timer/1» d v) := by
-  obtain ⟨steps, abs, mem, L, effects, ok⟩ := post
+    {s s' : Vrr.Sys c Term} {v : Term} (post : PostAt ids p r₀ s s' v) (named : Named d ids p v) :
+    Returns (PostAt ids p r₀ s s') («reset_primary_inactivity_timer/1» d v) := by
+  obtain ⟨steps, abs, mem, fixed, L, effects, ok⟩ := post
   obtain ⟨E, rfl⟩ := abs.map
   rw [reset_timer_eq named abs effects, Returns_ok]
-  refine ⟨steps, abs.put _, mem.put _, _, Bound.put_same, ok.other fun to m h => ?_⟩
+  refine ⟨steps, abs.put _, mem.put _, fixed.put _, _, Bound.put_same, ok.other fun to m h => ?_⟩
   unfold timerEffect at h
   split at h <;> simp at h
 
 open Elixir.Vsr.Replica in
 /-- PREPARE-OK `v, n, p` to the primary, which a primary does not send itself. -/
 theorem send_prepare_ok_post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s s' : Vrr.Sys c Term} {v : Term} {n : Nat} (post : PostAt ids p s s' v) (named : Named d ids p v)
+    {s s' : Vrr.Sys c Term} {v : Term} {n : Nat} (post : PostAt ids p r₀ s s' v) (named : Named d ids p v)
     (op : Bound "op_number" v (.integer n))
     (mem : p ≠ Vrr.primary c (s'.procs p).viewNum → .prepareOk (s'.procs p).viewNum n p.val ∈ s'.msgs) :
-    Returns (PostAt ids p s s') («send_prepare_ok/1» d v) := by
+    Returns (PostAt ids p r₀ s s') («send_prepare_ok/1» d v) := by
   have abs := post.2.1
   obtain ⟨E, rfl⟩ := abs.map
   unfold «send_prepare_ok/1»
@@ -108,7 +108,7 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     (hv : ps₁.viewNum = (s.procs p).viewNum) (hs : ps₁.status = .normal) (hl : ps₁.log = pcmds ++ cmds)
     (hc : ps₁.commitNum = max (s.procs p).commitNum k)
     (step : Vrr.Step p s ⟨Vrr.update s.procs p ps₁, s.msgs ++ [.prepareOk (s.procs p).viewNum n p.val]⟩) :
-    Returns (Post ids p s) («install_new_state/3» (disp (depth + 2)) (.map E) ns (Term.list P)) := by
+    Returns (Post ids p (.map E) s) («install_new_state/3» (disp (depth + 2)) (.map E) ns (Term.list P)) := by
   unfold «install_new_state/3»
   simp only [opn, abs.view, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok,
     Term.true]
@@ -185,7 +185,9 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   have abs₄ : Abs v₄ ps₁ :=
     ⟨hv ▸ keep _ _ (by simp [installKeys]) view₁, hs ▸ keep _ _ (by simp [installKeys]) status₁, by simp [hs],
       ⟨P ++ Ll, base₄.log, hl ▸ LogAbs.append pre (by simpa [Nat.add_comm] using after)⟩, hc ▸ base₄.commit,
-      fun h => by simp [hs] at h, fun h => by simp [hs] at h, ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
+      fun h => by simp [hs] at h, fun h => by simp [hs] at h,
+      hl ▸ op_bound base₄.op (LogAbs.append pre (by simpa [Nat.add_comm] using after)) (by simp; omega),
+      ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   let s₁ : Vrr.Sys c Term := ⟨Vrr.update s.procs p ps₁, s.msgs ++ [.prepareOk ps.viewNum n p.val]⟩
@@ -196,15 +198,19 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     (by rw [same, hv]) fun _ h => List.mem_append_left _ h
   obtain ⟨X, effects₄, quietX⟩ := quiet.2 [] effects₁
   simp only [List.append_nil] at effects₄
-  have post₄ : PostAt ids p s s₁ v₄ :=
-    ⟨.step step .refl, by rw [same]; exact abs₄, mem₄, X, effects₄, by simpa using (SendsOk.nil ids s₁.msgs).quiet quietX⟩
+  have fixed₁ : Fixed (.map E) v₁ := by
+    simp only [v₁, installMap]
+    iterate 3 refine Fixed.put _ ?_
+    exact Fixed.refl _
+  have post₄ : PostAt ids p (.map E) s s₁ v₄ :=
+    ⟨.step step .refl, by rw [same]; exact abs₄, mem₄, fixed₁.keep quiet.1 (by simp [installKeys, fixedKeys]), X, effects₄, by simpa using (SendsOk.nil ids s₁.msgs).quiet quietX⟩
   obtain ⟨E₄, rfl⟩ := base₄.map
   rw [reset_timer_eq named₄ abs₄ effects₄, Except.ok_bind]
   have post₅ := post₄
-  obtain ⟨steps, -, mem₅, L₅, effects₅, ok⟩ := post₅
+  obtain ⟨steps, -, mem₅, fixed₅, L₅, effects₅, ok⟩ := post₅
   have hX : L₅ = X := list_inj (bound_unique effects₅ effects₄)
   subst hX
-  refine (send_prepare_ok_post (s' := s₁) ⟨steps, by rw [same]; exact abs₄.put _, mem₅.put _, _, Bound.put_same,
+  refine (send_prepare_ok_post (s' := s₁) ⟨steps, by rw [same]; exact abs₄.put _, mem₅.put _, fixed₅.put _, _, Bound.put_same,
     ok.other fun to m h => by unfold timerEffect at h; split at h <;> simp at h⟩ (named₄.put _)
     (base₄.op.put (by decide)) fun _ => by rw [same, hv]; simp [s₁, ps]).mono fun _ h => h.post
 

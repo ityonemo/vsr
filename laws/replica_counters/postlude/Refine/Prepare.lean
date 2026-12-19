@@ -10,7 +10,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 /-- The keys appending a log entry changes. -/
 def appendKeys : List String := ["log", "op_number", "client_table", "log_write"]
@@ -71,7 +71,7 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     (event : PrepareEvent e v cmd n k) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) (sent : .prepare v cmd n k ∈ s.msgs) (k_le : k ≤ n) :
-    Returns (Post ids p s) («prepare_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («prepare_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   obtain ⟨client, request, op, opn, client_id, request_number, operation, rfl⟩ := event.entry
@@ -102,7 +102,9 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
       (Term.list [timerEffect p (s.procs p)]) E)) (Term.list [timerEffect p (s.procs p)]) := Bound.put_same
   have sends_h : SendsOk ids [timerEffect p (s.procs p)] s.msgs :=
     (SendsOk.nil _ _).other fun to m h => by simp [timerEffect] at h; split at h <;> simp at h
-  have post_h : PostAt ids p s s _ := ⟨.refl, abs_h, mem_h, _, effects_h, sends_h⟩
+  have fixed_h : Fixed (.map E) (.map (Term.mapPut (.atom "effects") (Term.list [timerEffect p (s.procs p)]) E)) :=
+    (Fixed.refl _).put _
+  have post_h : PostAt ids p (.map E) s s _ := ⟨.refl, abs_h, mem_h, fixed_h, _, effects_h, sends_h⟩
   unfold «accept_prepare/2»
   rw [primary?_eq named_h abs_h, Except.ok_bind]
   by_cases pr : p = Vrr.primary c (s.procs p).viewNum
@@ -136,8 +138,8 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     have step : Vrr.Step p s s₁ :=
       Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <|
         Or.inr <| Or.inl ⟨normal, rfl, rfl⟩
-    have post₁ : PostAt ids p s s₁ _ :=
-      ⟨.step step .refl, abs_h, mem_h.mono rfl fun M h => List.mem_append_left _ h, _, effects_h,
+    have post₁ : PostAt ids p (.map E) s s₁ _ :=
+      ⟨.step step .refl, abs_h, mem_h.mono rfl fun M h => List.mem_append_left _ h, fixed_h, _, effects_h,
         sends_h.mono fun M h => List.mem_append_left _ h⟩
     have n_eq : ((L.length : Int)) = (((s.procs p).log.length : Nat) : Int) := by rw [hlen]
     rw [n_eq]
@@ -202,12 +204,13 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   have keeps₂ : Keeps ("effects" :: appendKeys ++ committedKeys)
       (.map (Term.mapPut (.atom "effects") (Term.list [timerEffect p (s.procs p)]) E)) v₂ :=
     fun key hk x h => keep key x hk h
+  have logAbs₂ : LogAbs 1 (L ++ [entry]) ps₁.log := LogAbs.append logAbs (by rw [Nat.add_comm]; exact (⟨(show L.length + 1 = n by omega) ▸ entryAbs, trivial⟩ : LogAbs (L.length + 1) [entry] [cmd']))
   have abs₂ : Abs v₂ ps₁ :=
     ⟨keep _ _ (by simp [appendKeys, committedKeys]) abs_h.view,
       keep _ _ (by simp [appendKeys, committedKeys]) abs_h.status, abs.live,
-      ⟨L ++ [entry], base₂.log, LogAbs.append logAbs (by rw [Nat.add_comm]; exact (⟨(show L.length + 1 = n by omega) ▸ entryAbs, trivial⟩ : LogAbs (L.length + 1) [entry] [cmd']))⟩,
+      ⟨L ++ [entry], base₂.log, logAbs₂⟩,
       base₂.commit, fun h => by simp [ps₁, normal] at h, fun h => by simp [ps₁, normal] at h,
-      ⟨T₂, _, tb₂, base₂.log, ok₂⟩⟩
+      op_bound base₂.op logAbs₂ (by simp), ⟨T₂, _, tb₂, base₂.log, ok₂⟩⟩
   have named₂ : Named (disp (depth + 2)) ids p v₂ := named_h.keep keeps₂ (by simp [appendKeys, committedKeys])
     (by simp [appendKeys, committedKeys]) (by simp [appendKeys, committedKeys])
   have mem₂ : Mem ids p v₂ s₁ := (mem_h.keep keeps₂ (by simp [memKeys, appendKeys, committedKeys])).mono
@@ -215,8 +218,8 @@ theorem prepare_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   have effects₁ : Bound "effects" (.map E₁) (Term.list [timerEffect p (s.procs p)]) :=
     keeps₁ _ (by simp [appendKeys]) _ effects_h
   obtain ⟨X, effects₂, quietX⟩ := quiet₂.2 _ effects₁
-  have post₂ : PostAt ids p s s₁ v₂ :=
-    ⟨.step step .refl, by rw [same]; exact abs₂, mem₂, _, effects₂,
+  have post₂ : PostAt ids p (.map E) s s₁ v₂ :=
+    ⟨.step step .refl, by rw [same]; exact abs₂, mem₂, (fixed_h.keep keeps₁).keep quiet₂.1, _, effects₂,
       (sends_h.mono fun _ h => List.mem_append_left _ h).quiet quietX⟩
   refine (send_prepare_ok_post post₂ named₂ (n := n) (by rw [show (n : Int) = L.length + 1 by omega]; exact base₂.op)
     fun _ => by rw [same]; simp [s₁, ps₁]).mono fun _ h => h.post

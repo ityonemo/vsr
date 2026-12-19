@@ -12,7 +12,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 theorem Pairs.of_forall {α β : Type} {R : α → β → Prop} :
     ∀ {l : List α}, (∀ a ∈ l, ∃ b, R a b) → ∃ bs, Pairs R l bs
@@ -95,13 +95,13 @@ DO-VIEW-CHANGEs from `f + 1` replicas, its own among them. Its own carries a
 commit-number at least its own (`own`, an invariant of the model). -/
 theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {s s' : Vrr.Sys c Term} {E : List (Term × Term)} {L : List Term}
-    (post : PostAt ids p s s' (.map E)) (named : Named (disp (depth + 2)) ids p (.map E))
+    (post : PostAt ids p r₀ s s' (.map E)) (named : Named (disp (depth + 2)) ids p (.map E))
     (base : Base (.map E) L L.length (.integer (s'.procs p).commitNum))
     (vc : (s'.procs p).status = .viewChange) (pr : Vrr.primary c (s'.procs p).viewNum = p)
     (own : ∀ log lnv k, .doViewChange (s'.procs p).viewNum log lnv k p.val ∈ s'.msgs →
       (s'.procs p).commitNum ≤ k) :
-    Returns (Post ids p s) («maybe_start_view/1» (disp (depth + 2)) (.map E)) := by
-  obtain ⟨steps, abs, mem, X₀, effects₀, sends₀⟩ := post
+    Returns (Post ids p r₀ s) («maybe_start_view/1» (disp (depth + 2)) (.map E)) := by
+  obtain ⟨steps, abs, mem, fixed₀, X₀, effects₀, sends₀⟩ := post
   obtain ⟨D, dvcs, held⟩ := mem.dvcs
   have fdiv : Erlang.erlang.«div/2» (.integer ((c.n : Int) - 1)) (.integer 2) = .ok (.integer c.f) := by
     have n_eq : (c.n : Int) = 2 * c.f + 1 := by simp [Vrr.Config.n]
@@ -113,8 +113,8 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
     Except.pure_eq_ok, Except.ok_bind]
   let ps := s'.procs p
   let w := ps.viewNum
-  have unchanged : Returns (Post ids p s) (.ok (.map E)) := by
-    simp only [Returns_ok]; exact ⟨s', steps, abs, mem, X₀, effects₀, sends₀⟩
+  have unchanged : Returns (Post ids p r₀ s) (.ok (.map E)) := by
+    simp only [Returns_ok]; exact ⟨s', steps, abs, mem, fixed₀, X₀, effects₀, sends₀⟩
   have cond : ∀ b : Bool, Except.andAlso
       (Except.ok (if (c.f : Int) < ((Term.mapEntries D).map Prod.snd).length then Term.true else Term.false))
       (Except.ok (if (Term.mapLookup D (ids p)).isSome = true then Term.true else Term.false)) b =
@@ -273,7 +273,7 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
   have abs₄ : Abs v₄ ps₁ :=
     ⟨keep _ _ (by simp [installKeys]) view₁, keep _ _ (by simp [installKeys]) status₁, by simp [ps₁],
       ⟨Lb, base₄.log, atb.entries⟩, base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h,
-      ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
+      op_bound base₄.op atb.entries rfl, ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   obtain ⟨-, ⟨O, oks, acked⟩, -⟩ := mem
@@ -286,8 +286,13 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
       exact oks
     · simp only [v₁, startedMap]; refine Bound.put ?_ (by decide); exact Bound.put_same
   obtain ⟨X, effects₄, quietX⟩ := quiet.2 _ effects₁
-  have post₄ : PostAt ids p s s₁ v₄ :=
-    ⟨Steps.snoc steps step, by rw [same]; exact abs₄, mem₄, _, effects₄,
+  have fixed₁ : Fixed r₀ v₁ := by
+    simp only [v₁, startedMap]
+    repeat (refine Fixed.put _ ?_)
+    exact fixed₀
+  have post₄ : PostAt ids p r₀ s s₁ v₄ :=
+    ⟨Steps.snoc steps step, by rw [same]; exact abs₄, mem₄, fixed₁.keep quiet.1 (by simp [installKeys, fixedKeys]),
+      _, effects₄,
       (sends₀.mono fun _ h => List.mem_append_left _ h).quiet quietX⟩
   obtain ⟨E₄, rfl⟩ := base₄.map
   simp only [abs₄.view, base₄.log, base₄.op, base₄.commit, Except.pure_eq_ok, Except.ok_bind]
@@ -308,14 +313,14 @@ def OwnDvc (p : Vrr.Replica c) (s : Vrr.Sys c Term) : Prop :=
 
 /-- Remembering the DO-VIEW-CHANGEs `D'` of the view. -/
 theorem PostAt.put_dvcs {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : Vrr.Sys c Term}
-    {E : List (Term × Term)} (post : PostAt ids p s s' (.map E)) {D' : List (Term × Term)}
+    {E : List (Term × Term)} (post : PostAt ids p r₀ s s' (.map E)) {D' : List (Term × Term)}
     (held : ∀ kv ∈ D', ∃ (q : Vrr.Replica c) (log : List Term) (lnv k : Nat), kv.1 = ids q ∧
       MsgAbs ids (ids p) kv.2 (.doViewChange (s'.procs p).viewNum log lnv k q.val) ∧
       .doViewChange (s'.procs p).viewNum log lnv k q.val ∈ s'.msgs) :
-    PostAt ids p s s' (.map (Term.mapPut (.atom "do_view_changes") (.map D') E)) := by
-  obtain ⟨steps, abs, ⟨⟨Q, svcs, nodup, sent⟩, ⟨O, oks, acked⟩, -⟩, L, effects, ok⟩ := post
+    PostAt ids p r₀ s s' (.map (Term.mapPut (.atom "do_view_changes") (.map D') E)) := by
+  obtain ⟨steps, abs, ⟨⟨Q, svcs, nodup, sent⟩, ⟨O, oks, acked⟩, -⟩, fixed, L, effects, ok⟩ := post
   exact ⟨steps, abs.put _, ⟨⟨Q, svcs.put (by decide), nodup, sent⟩, ⟨O, oks.put (by decide), acked⟩,
-    ⟨D', Bound.put_same, held⟩⟩, L, effects.put (by decide), ok⟩
+    ⟨D', Bound.put_same, held⟩⟩, fixed.put _, L, effects.put (by decide), ok⟩
 
 open Elixir.Vsr.Replica in
 theorem dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica c} {s : Vrr.Sys c Term}
@@ -324,7 +329,7 @@ theorem dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
     (named : Named (disp (depth + 2)) ids p r) (base : Base r L L.length C) (abs : Abs r (s.procs p))
     (mem : Mem ids p r s) (effects : Bound "effects" r .nil) (sent : .doViewChange w cmds lnv k q.val ∈ s.msgs)
     (own : ∀ s', Steps p s s' → OwnDvc p s') :
-    Returns (Post ids p s) («do_view_change_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («do_view_change_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨Le, q', hq', at_⟩ := MsgAbs.dvc event
   rw [show q' = q from Fin.ext hq'] at at_
   obtain ⟨E, rfl⟩ := abs.map
@@ -332,7 +337,7 @@ theorem dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
   unfold «do_view_change_impl/2»
   simp only [at_.struct, at_.view, abs.view, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«>/2_integers»]
   -- `current`: the replica, moved to view `w` if that is later (§6.1).
-  refine Returns.bind (Q := fun cur => ∃ s' L' C', PostAt ids p s s' cur ∧ Named (disp (depth + 2)) ids p cur ∧
+  refine Returns.bind (Q := fun cur => ∃ s' L' C', PostAt ids p (.map E) s s' cur ∧ Named (disp (depth + 2)) ids p cur ∧
       Base cur L' L'.length C' ∧ Steps p s s' ∧ ∀ M ∈ s.msgs, M ∈ s'.msgs) ?_
     fun cur ⟨s', L', C', post', named', base', steps', grow⟩ => ?_
   · by_cases later : (s.procs p).viewNum < w
@@ -403,7 +408,7 @@ theorem dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
   have put : ∀ D' : List (Term × Term), (∀ kv ∈ D', ∃ (q' : Vrr.Replica c) (log : List Term) (lnv' k' : Nat),
       kv.1 = ids q' ∧ MsgAbs ids (ids p) kv.2 (.doViewChange (s'.procs p).viewNum log lnv' k' q'.val) ∧
       .doViewChange (s'.procs p).viewNum log lnv' k' q'.val ∈ s'.msgs) →
-      Returns (Post ids p s) (do
+      Returns (Post ids p (.map E) s) (do
         let x ← Except.guard (Erlang.erlang.«is_map/1» (Term.map E'))
           (fun _ => Erlang.maps.«update/3» (Term.atom "do_view_changes") (.map D') (Term.map E'))
           fun _ => Except.error (Exception.error (Term.tuple #[Term.atom "badmap", Term.map E']))
@@ -448,7 +453,7 @@ theorem dvc_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Repl
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
     ∀ s : Vrr.Sys c Term, Vrr.Reachable s → Abs r (s.procs p) → Mem ids p r s →
       .doViewChange w cmds lnv k q.val ∈ s.msgs →
-      ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs :=
+      ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs ∧ Fixed r r' ∧ Bound "effects" r' .nil :=
   fun s reach abs mem sent => refines_at (by
     rw [route_dvc depth event]
     exact dvc_post depth event named base abs mem effects sent fun s' steps => own s' (steps.reachable reach))

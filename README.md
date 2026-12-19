@@ -216,14 +216,20 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   message (the model's message on the network), a client's REQUEST and
   GET-REQUEST-NUMBER, and the two timers.
 
-  The abstraction also asks that the client table agree with the log
-  (SPECIFICATION.md §6.5): each log entry's request is at most its client's
-  record. Every step keeps this, so it holds of every replica that starts
-  with an empty table and log. Facts about the model, such as a message's
-  commit-number being within its log, come from the model's invariant. Two
-  facts about the code are still hypotheses: the replica names the others
-  as the model does, and its counters are consistent, which the law above
-  proves.
+  What the replica must hold of the model's state (`Holds`) is the same
+  before and after the step, so it holds after any number of steps if it
+  holds at the start. Besides the abstraction it asks that:
+  - the client table agrees with the log (SPECIFICATION.md §6.5): each log
+    entry's request is at most its client's record;
+  - the counters are consistent;
+  - the replica names the others as the model does. No step changes its
+    node id, cluster size or set of replicas.
+
+  Facts about the model, such as a message's commit-number being within its
+  log, come from the model's invariant. Not yet proved: that a new replica
+  holds of the model's initial state, that a restart from the disk holds of
+  the model's restart, and the composition of replicas into a cluster whose
+  network carries the messages the model's does.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx

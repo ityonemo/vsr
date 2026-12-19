@@ -10,7 +10,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 /-- The event NEW-STATE `v, cmds, n, k`. Its commit-number is at most its
 op-number, as in every NEW-STATE the model sends. -/
@@ -35,7 +35,7 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (C_le : (s.procs p).commitNum ≤ L.length)
     (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil)
     (sent : .newState v cmds n k p.val ∈ s.msgs) (k_le : k ≤ n) :
-    Returns (Post ids p s) («new_state_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («new_state_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   obtain ⟨Ll, logged, after⟩ := event.log
@@ -48,7 +48,7 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
   simp only [event.struct, event.view, event.op, logged, abs.view, abs.status, base.op, base.commit, log',
     Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«length/1_list», Erlang.erlang.«-/2_integers»,
     Erlang.erlang.«==/2_integers», Erlang.erlang.«/=/2_integers», Erlang.erlang.«</2_integers»]
-  have unchanged : Returns (Post ids p s) (.ok (.map E)) := by
+  have unchanged : Returns (Post ids p (.map E) s) (.ok (.map E)) := by
     simp only [Returns_ok]; exact ⟨s, PostAt.start abs mem effects⟩
   have live := abs.live
   by_cases drop : v ≠ (s.procs p).viewNum ∨ n < Ll.length

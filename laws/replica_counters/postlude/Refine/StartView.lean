@@ -10,7 +10,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {r₀ : Term}
 
 /-- The event START-VIEW `w, log, k`. Its commit-number is within its log, as
 in every START-VIEW the model sends. -/
@@ -58,7 +58,7 @@ theorem start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
     (base : Base r L L.length (.integer (s.procs p).commitNum))
     (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil)
     (sent : .startView w cmds k ∈ s.msgs) :
-    Returns (Post ids p s) («start_view_impl/2» (disp (depth + 2)) e r) := by
+    Returns (Post ids p r s) («start_view_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   unfold «start_view_impl/2»
@@ -159,7 +159,7 @@ theorem start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
     ⟨keep _ _ (by simp [installKeys]) view₁, keep _ _ (by simp [installKeys]) status₁, by simp [ps₁],
       ⟨Ll, base₄.log, event.entries⟩,
       by rw [show ((max ps.commitNum k : Nat) : Int) = max (ps.commitNum : Int) k by omega]; exact base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h,
-      ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
+      op_bound base₄.op event.entries rfl, ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   have mem₄ : Mem ids p v₄ s₁ := by
@@ -171,8 +171,13 @@ theorem start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
     · simp only [v₁, startMap]; exact Bound.put_same
   obtain ⟨X, effects₄, quietX⟩ := quiet.2 [] effects₁
   simp only [List.append_nil] at effects₄
-  have post₄ : PostAt ids p s s₁ v₄ :=
-    ⟨.step step .refl, by rw [same]; exact abs₄, mem₄, X, effects₄,
+  have fixed₁ : Fixed (.map E) v₁ := by
+    simp only [v₁, startMap]
+    iterate 7 refine Fixed.put _ ?_
+    exact Fixed.refl _
+  have fixed₄ : Fixed (.map E) v₄ := fixed₁.keep quiet.1 (by simp [installKeys, fixedKeys])
+  have post₄ : PostAt ids p (.map E) s s₁ v₄ :=
+    ⟨.step step .refl, by rw [same]; exact abs₄, mem₄, fixed₄, X, effects₄,
       by simpa using (SendsOk.nil ids s₁.msgs).quiet quietX⟩
   obtain ⟨E₄, rfl⟩ := base₄.map
   rw [reset_timer_eq named₄ abs₄ effects₄]
@@ -182,8 +187,8 @@ theorem start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
       (.integer Ll.length) := base₄.op.put (by decide)
   simp only [Except.ok_bind, commit₅, op₅, Except.pure_eq_ok, Erlang.erlang.«</2_integers»]
   have sends₄ : SendsOk ids X s₁.msgs := by simpa using (SendsOk.nil ids s₁.msgs).quiet quietX
-  have post₅ : PostAt ids p s s₁ (.map (Term.mapPut (.atom "effects") (Term.list (timerEffect p ps₁ :: X)) E₄)) :=
-    ⟨.step step .refl, by rw [same]; exact abs₄.put _, mem₄.put _, _, Bound.put_same,
+  have post₅ : PostAt ids p (.map E) s s₁ (.map (Term.mapPut (.atom "effects") (Term.list (timerEffect p ps₁ :: X)) E₄)) :=
+    ⟨.step step .refl, by rw [same]; exact abs₄.put _, mem₄.put _, fixed₄.put _, _, Bound.put_same,
       sends₄.other fun to m h => by unfold timerEffect at h; split at h <;> simp at h⟩
   by_cases behind : max ps.commitNum k < Ll.length
   · have : max (ps.commitNum : Int) k < Ll.length := by omega

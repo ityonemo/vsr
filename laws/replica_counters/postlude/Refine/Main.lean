@@ -9,10 +9,11 @@ public import Vrr.Safety
 /-! Every step of `Vsr.Replica` refines the model `Vrr`: from a reachable
 state of the model that the replica abstracts, the step's handler is a
 sequence of the model's steps of that replica, which sends every message the
-step sends. The abstraction includes the client table's agreement with the
-log, which every step therefore keeps. The slices are in the other files; here they are gathered, and the
-facts about messages that some of them take are discharged by the model's
-invariant (`Vrr.Inv`). -/
+step sends. What the replica holds of the model's state (`Holds`): the
+abstraction, with the client table's agreement with the log; its names for
+the others; and consistent counters. The step keeps it. The slices are in
+the other files; here they are gathered, and the facts about messages that
+some of them take are discharged by the model's invariant (`Vrr.Inv`). -/
 
 open Lynx
 
@@ -60,21 +61,50 @@ theorem own_dvc_of_reachable {p : Vrr.Replica c} {s : Vrr.Sys c Term} (reach : V
     rw [(unique _ _ _ sent).2.2]
     exact ge
 
-/-- A step of the replica `p`, from a reachable state of the model it
-abstracts, refines the model: the model reaches, by steps of `p`, a state the
-new replica abstracts, in which every message the step sends is on the
+/-- What the replica `p` holds of the model's state `s`: `s` abstracts it,
+its vote tallies are of messages on the network, it names the others as the
+model does, its counters are consistent, and it has no effects pending. -/
+structure Holds (d : Dispatcher) (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (r : Term)
+    (s : Vrr.Sys c Term) : Prop where
+  abs : Abs r (s.procs p)
+  mem : Mem ids p r s
+  named : Named d ids p r
+  base : ∃ (L : List Term) (C : Nat), Base r L L.length (.integer C)
+  effects : Bound "effects" r .nil
+
+/-- A replica that keeps the fixed keys of one with consistent counters, and
+that the model abstracts, has consistent counters. -/
+theorem base_of_abs {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.Sys c Term}
+    {r r' : Term} {L : List Term} {O : Int} {C : Term} (base : Base r L O C) (fixed : Fixed r r')
+    (abs : Abs r' (s.procs p)) (mem : Mem ids p r' s) (effects : Bound "effects" r' .nil) :
+    ∃ (L' : List Term) (C' : Nat), Base r' L' L'.length (.integer C') := by
+  obtain ⟨L', log, logAbs⟩ := abs.log
+  obtain ⟨T, -, table, -⟩ := abs.table
+  obtain ⟨Q, votes, -⟩ := mem.svcs
+  obtain ⟨D, dvcs, -⟩ := mem.dvcs
+  obtain ⟨n, size, one⟩ := base.cluster
+  obtain ⟨R, M, replicas, shape⟩ := base.replicas
+  refine ⟨L', (s.procs p).commitNum, fixed _ (by simp [fixedKeys]) _ base.struct, log,
+    by rw [logAbs.length]; exact abs.op, abs.commit, ⟨[], effects⟩,
+    fixed _ (by simp [fixedKeys]) _ base.module, ⟨n, fixed _ (by simp [fixedKeys]) _ size, one⟩,
+    ⟨_, votes⟩, ⟨T, table⟩, ⟨R, M, fixed _ (by simp [fixedKeys]) _ replicas, shape⟩, ⟨D, dvcs⟩⟩
+
+/-- A step of the replica `p`, from a reachable state of the model that it
+holds of, refines the model: the model reaches, by steps of `p`, a state that
+the new replica holds of, in which every message the step sends is on the
 network. -/
 theorem step_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s : Vrr.Sys c Term} {r e r' effs : Term} {L : List Term} {C : Nat}
-    (reach : Vrr.Reachable s) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
-    (named : Named (disp (depth + 2)) ids p r) (base : Base r L L.length (.integer C))
-    (effects : Bound "effects" r .nil) (event : Handled ids p s e)
+    {s : Vrr.Sys c Term} {r e r' effs : Term}
+    (reach : Vrr.Reachable s) (holds : Holds (disp (depth + 2)) ids p r s) (event : Handled ids p s e)
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
-    ∃ s', Steps p s s' ∧ Vrr.Reachable s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs := by
+    ∃ s', Steps p s s' ∧ Vrr.Reachable s' ∧ Holds (disp (depth + 2)) ids p r' s' ∧ Sent ids effs s'.msgs := by
+  obtain ⟨abs, mem, named, ⟨L, C, base⟩, effects⟩ := holds
   obtain ⟨VL, inv⟩ := Vrr.reachable_inv reach
-  suffices h : ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs by
-    obtain ⟨s', steps, rest⟩ := h
-    exact ⟨s', steps, steps.reachable reach, rest⟩
+  suffices h : ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs ∧
+      Fixed r r' ∧ Bound "effects" r' .nil by
+    obtain ⟨s', steps, abs', mem', sent', fixed, effects'⟩ := h
+    exact ⟨s', steps, steps.reachable reach,
+      ⟨abs', mem', named.of_fixed fixed, base_of_abs base fixed abs' mem' effects', effects'⟩, sent'⟩
   cases event with
   | request event => exact request_refines depth event named base effects stepped s abs mem (by simp)
   | getRequestNumber struct => exact get_request_number_refines depth struct effects stepped s abs mem (by simp)
