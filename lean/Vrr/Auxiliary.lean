@@ -1,3 +1,5 @@
+module
+
 /-
 Facts about every reachable state that the temporal liveness proof needs on
 top of the safety invariant:
@@ -10,13 +12,14 @@ top of the safety invariant:
   correction of §7), or the START-VIEW it installed had it all committed.
 -/
 
-import Vrr.Liveness
+public import Vrr.Liveness
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (update prefix_self)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 

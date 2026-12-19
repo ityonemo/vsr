@@ -179,12 +179,7 @@ accepts once.
   these assumptions exist from every reachable state, so the result is not
   vacuous.
 
-`lean/VsrTla` is a Lean port of an independent TLA+ specification of the
-same paper ([pkj415/ViewStamped-Replication-TLA](https://github.com/pkj415/ViewStamped-Replication-TLA)).
-For behaviours without failures it proves `Safety`, `NeverForks` and
-`Refines` (the committed ordering only grows).
-
-Build both with `lake build` in `lean/`.
+Build it with `lake build` in `lean/`.
 
 ### The code: `laws/`
 

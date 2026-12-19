@@ -1,3 +1,5 @@
+module
+
 /-
 Liveness over time (SPECIFICATION.md §9.3, L1 and L2).
 
@@ -35,13 +37,14 @@ The proof:
    holds. The primary commits, and its COMMIT brings the backups up.
 -/
 
-import Vrr.Auxiliary
+public import Vrr.Auxiliary
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (card update prefix_self)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
@@ -395,13 +398,13 @@ theorem card_ge_of_others' {G : List (Replica c)} (hnd : G.Nodup) (hlen : c.f + 
     {P : Replica c} (hP : P ∈ G) {l : List Nat} (hmem : ∀ q ∈ G, q ≠ P → q.val ∈ l) :
     card l ≥ c.f := by
   have hnd' : ((G.erase P).map Fin.val).Nodup :=
-    VsrTla.nodup_map_of_inj (hnd.erase P) (fun _ _ _ _ e => Fin.ext e)
+    nodup_map_of_inj (hnd.erase P) (fun _ _ _ _ e => Fin.ext e)
   have hsub : ∀ x ∈ (G.erase P).map Fin.val, x ∈ l.eraseDups := by
     intro x hx
     obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
     obtain ⟨hne, hq⟩ := (hnd.mem_erase_iff).mp hq
     exact List.mem_eraseDups.mpr (hmem q hq hne)
-  have := VsrTla.length_le_of_nodup_subset hnd' (VsrTla.nodup_eraseDups l) hsub
+  have := length_le_of_nodup_subset hnd' (nodup_eraseDups l) hsub
   rw [List.length_map, List.length_erase_of_mem hP] at this
   show c.f ≤ card l
   unfold card
@@ -684,7 +687,7 @@ theorem Run.all_normal (h : Run G σ T) (hf : Fair G σ) (hnd : G.Nodup)
         refine ⟨h.msgs_mono hj (hF q hq), ?_⟩
         simp [dvcOf, isDoViewChangeFor, hvP]
       · rw [hsenders]
-        exact VsrTla.nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)
+        exact nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)
       · simpa [Q] using hlen
       · rw [hsenders]
         exact List.mem_map_of_mem hPM

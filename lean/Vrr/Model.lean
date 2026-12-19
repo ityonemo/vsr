@@ -1,3 +1,5 @@
+module
+
 /-
 A model of Viewstamped Replication as `SPECIFICATION.md` describes it: VR
 Revisited (Liskov & Cowling, MIT-CSAIL-TR-2012-021, in `papers/`). Section
@@ -63,11 +65,12 @@ says, it sends PREPARE-OK for its new op-number, as after START-VIEW (§6.4).
 `Vrr/Temporal.lean` uses this.
 -/
 
-import VsrTla.Proofs.Actions
+public import Vrr.Basic
+
+@[expose] public section
 
 namespace Vrr
 
-open VsrTla (card update)
 
 /-- A group of `2f + 1` replicas (§1). -/
 structure Config where

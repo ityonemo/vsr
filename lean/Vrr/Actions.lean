@@ -1,17 +1,19 @@
+module
+
 /-
 Each step other than a crash preserves the invariant: the step establishes
 it for the replica that acts and for the messages it sends, and
 `inv_of_frame` does the rest.
 -/
 
-import Vrr.Frame
+public import Vrr.Frame
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (card update take_eq_of_prefix take_length_of_prefix prefix_self
-  prefix_concat_of_getElem?)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
@@ -936,7 +938,7 @@ theorem chosen_le {s : Sys c Cmd} {VL : Nat → List Cmd} {w k k' : Nat}
   · exact Or.inl (Nat.le_zero.mp hk)
   · rcases Nat.eq_zero_or_pos k' with h0 | _
     · exact Or.inl h0
-    · refine Or.inr ⟨hs, Nat.le_trans hk hkl, Nat.le_trans hacks (VsrTla.card_mono ?_)⟩
+    · refine Or.inr ⟨hs, Nat.le_trans hk hkl, Nat.le_trans hacks (card_mono ?_)⟩
       intro x hx
       obtain ⟨n, hm, hkn, hne⟩ := mem_ackers.mp hx
       exact mem_ackers.mpr ⟨n, hm, Nat.le_trans hk hkn, hne⟩

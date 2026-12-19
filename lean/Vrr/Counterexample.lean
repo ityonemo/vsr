@@ -1,3 +1,5 @@
+module
+
 /-
 VR Revisited's recovery protocol (§8 of `SPECIFICATION.md`, VRR §4.3) can
 lose a committed operation. A replica that crashes forgets the view-change
@@ -22,11 +24,12 @@ R0 has committed `[true]` and R1 `[false]`: S1 fails. Every step follows the
 rules of the paper, and no more than `f` replicas are recovering at a time.
 -/
 
-import Vrr.Model
+public import Vrr.Model
+
+@[expose] public section
 
 namespace Vrr.Counterexample
 
-open VsrTla (update)
 
 abbrev C : Config := ⟨1⟩
 

@@ -1,3 +1,5 @@
+module
+
 /-
 §8 (correction) needs a replica's write to disk to be atomic: its log and
 the rest of its state together. If a crash can fall between the two, S4 One
@@ -21,11 +23,12 @@ being one: the replicas that acknowledged one of them count toward
 committing the other.
 -/
 
-import Vrr.Counterexample
+public import Vrr.Counterexample
+
+@[expose] public section
 
 namespace Vrr.TornWrite
 
-open VsrTla (update)
 open Vrr.Counterexample
 
 /-- R0 installs the START-VIEW for view 1 from R1. -/

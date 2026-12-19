@@ -1,3 +1,5 @@
+module
+
 /-
 Liveness, the protocol's part: no state the protocol can reach is stuck.
 
@@ -27,13 +29,14 @@ The construction follows §6 and §5:
    backups apply its COMMIT (§5.5, §5.6).
 -/
 
-import Vrr.Safety
+public import Vrr.Safety
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (card update length_le_of_nodup_subset nodup_eraseDups prefix_self)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
@@ -163,7 +166,7 @@ theorem card_ge_of_others {G : List (Replica c)} (hnd : G.Nodup) (hlen : G.lengt
     {P : Replica c} (hP : P ∈ G) {l : List Nat} (hmem : ∀ q ∈ G, q ≠ P → q.val ∈ l) :
     card l ≥ c.f := by
   have hnd' : ((G.erase P).map Fin.val).Nodup :=
-    VsrTla.nodup_map_of_inj (hnd.erase P) (fun _ _ _ _ e => Fin.ext e)
+    nodup_map_of_inj (hnd.erase P) (fun _ _ _ _ e => Fin.ext e)
   have hsub : ∀ x ∈ (G.erase P).map Fin.val, x ∈ l.eraseDups := by
     intro x hx
     obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
@@ -452,7 +455,7 @@ theorem start_all {V : Nat} (hnd : G.Nodup) (hlen : G.length = c.f + 1)
       refine ⟨(hsent q hq).2.2.2.2, ?_⟩
       simp [dvcOf, isDoViewChangeFor, hvP]
     · rw [hsenders]
-      exact VsrTla.nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)
+      exact nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)
     · simp [Q, hlen]
     · rw [hsenders]
       exact List.mem_map_of_mem hP

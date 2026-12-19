@@ -1,8 +1,5 @@
-name = "vsr_tla"
-defaultTargets = ["VsrTla", "Vrr"]
-
-[[lean_lib]]
-name = "VsrTla"
+name = "vrr"
+defaultTargets = ["Vrr"]
 
 [[lean_lib]]
 name = "Vrr"

@@ -1,14 +1,24 @@
+module
+
 /-
-Counting facts for `card` (the cardinality of a set given as a list), and
-the quorum intersection argument: two majorities of the processes share a
-process.
+Generic helpers for the model: function update, the cardinality of a list
+taken as a set, counting and quorum intersection, and list prefixes.
 -/
 
-import VsrTla.ViewStampedReplication
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
-namespace VsrTla
+namespace Vrr
+
+/-- `f` with `a` mapped to `b`. -/
+def update {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : β) : α → β :=
+  fun x => if x = a then b else f x
+
+/-- The cardinality of a set given as a list that may repeat. -/
+def card {α : Type} [DecidableEq α] (xs : List α) : Nat := xs.eraseDups.length
+
+section
 
 variable {α β : Type} [DecidableEq α]
 
@@ -101,4 +111,42 @@ theorem pigeonhole {n : Nat} {l₁ l₂ : List Nat} (h₁ : l₁.Nodup) (h₂ : 
   simp only [List.length_append, List.length_range] at this
   omega
 
-end VsrTla
+end
+
+/-! ## Prefixes -/
+
+theorem take_eq_of_prefix {α : Type} {A B : List α} (h : A <+: B) {k : Nat}
+    (hk : k ≤ A.length) : B.take k = A.take k := by
+  obtain ⟨t, rfl⟩ := h
+  exact List.take_append_of_le_length hk
+
+theorem take_length_of_prefix {α : Type} {A B : List α} (h : A <+: B) :
+    B.take A.length = A := by
+  obtain ⟨t, rfl⟩ := h
+  simp
+
+theorem getElem?_of_prefix {α : Type} {A B : List α} (h : A <+: B) {i : Nat}
+    (hi : i < A.length) : B[i]? = A[i]? := by
+  obtain ⟨t, rfl⟩ := h
+  exact List.getElem?_append_left hi
+
+/-- Two prefixes of one list: one is a prefix of the other. -/
+theorem prefix_comparable {α : Type} {A B C : List α} (ha : A <+: C) (hb : B <+: C) :
+    A <+: B ∨ B <+: A := by
+  rcases Nat.le_total A.length B.length with h | h
+  · exact Or.inl (List.prefix_of_prefix_length_le ha hb h)
+  · exact Or.inr (List.prefix_of_prefix_length_le hb ha h)
+
+theorem prefix_self {α : Type} (l : List α) : l <+: l := ⟨[], List.append_nil _⟩
+
+theorem prefix_concat_of_getElem? {α : Type} {A B : List α} {x : α} (h : A <+: B)
+    (hx : B[A.length]? = some x) : A ++ [x] <+: B := by
+  obtain ⟨t, rfl⟩ := h
+  cases t with
+  | nil => simp at hx
+  | cons y t =>
+    simp at hx
+    subst hx
+    exact ⟨t, by simp⟩
+
+end Vrr

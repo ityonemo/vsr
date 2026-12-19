@@ -1,3 +1,5 @@
+module
+
 /-
 The assumptions of `Vrr/Temporal.lean` can be met: from any reachable state,
 a scheduler that offers each fair action its turn infinitely often, and
@@ -10,7 +12,9 @@ offering slots `0 … b` in order, so every slot comes up in every block past
 its number.
 -/
 
-import Vrr.Temporal
+public import Vrr.Temporal
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 

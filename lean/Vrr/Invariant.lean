@@ -1,3 +1,5 @@
+module
+
 /-
 The inductive invariant of the VR Revisited model, for behaviours without
 crashes, and what it implies: S1–S4, I2, I6 and duplicate-free logs.
@@ -13,15 +15,14 @@ shares a replica with them, so the log that view starts from contains those
 entries (`chosen_prefix`).
 -/
 
-import Vrr.Model
+public import Vrr.Model
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (card update take_eq_of_prefix take_length_of_prefix getElem?_of_prefix
-  prefix_comparable pigeonhole exists_nodup_image nodup_eraseDups length_le_of_nodup_subset
-  nodup_map_of_inj prefix_self)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
@@ -125,7 +126,7 @@ theorem mem_ackers {s : Sys c Cmd} {v k pv x : Nat} :
 
 theorem ackers_append {s s' : Sys c Cmd} {new : List (Msg Cmd)} (h : s'.msgs = s.msgs ++ new)
     (v k pv : Nat) : card (ackers s v k pv) ≤ card (ackers s' v k pv) := by
-  apply VsrTla.card_mono
+  apply card_mono
   intro x hx
   obtain ⟨n, hm, hk, hne⟩ := mem_ackers.mp hx
   exact mem_ackers.mpr ⟨n, by rw [h]; exact List.mem_append_left _ hm, hk, hne⟩

@@ -1,3 +1,5 @@
+module
+
 /-
 The safety properties of `SPECIFICATION.md` §9, for every behaviour, with
 replicas crashing and restarting from disk (§8): S1 Agreement, S2 Survival,
@@ -5,14 +7,14 @@ S3 Quorum, S4 One history per view, I2/I6 with duplicate-free logs, and M1/M2 fo
 every step.
 -/
 
-import Vrr.Actions
+public import Vrr.Actions
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (card take_eq_of_prefix prefix_comparable nodup_eraseDups
-  length_le_of_nodup_subset)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
@@ -107,7 +109,7 @@ theorem inv_quorum (h : Inv s VL) : Quorum s := by
         exact chosen_in_log h (Or.inr ⟨hstarted, hk, hacks⟩) q hwl
           (fun e => Nat.le_trans hkn (hlog e.symm))
     have := length_le_of_nodup_subset hPnd
-      (VsrTla.nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)) hsub
+      (nodup_map_of_inj hnd (fun _ _ _ _ e => Fin.ext e)) hsub
     simp only [List.length_map, List.length_cons, P] at this
     have : (ackers s w (s.procs a).commitNum (primary c w).val).eraseDups.length ≥ c.f := hacks
     omega
@@ -142,7 +144,7 @@ theorem prefix_of_comparable {α : Type} {A B : List α} (h : A <+: B ∨ B <+: 
   rcases h with h | h
   · exact h
   · rw [h.eq_of_length (Nat.le_antisymm h.length_le hlen)]
-    exact VsrTla.prefix_self _
+    exact prefix_self _
 
 /-- M1, M2: every step keeps views and committed prefixes growing. -/
 theorem monotone {s s' : Sys c Cmd} (h : Reachable s) (hstep : Next s s') : Monotone s s' := by
@@ -161,6 +163,6 @@ theorem monotone {s s' : Sys c Cmd} (h : Reachable s) (hstep : Next s s') : Mono
   · obtain ⟨_, hps, _⟩ := hstep
     intro q
     rw [hps]
-    exact ⟨Nat.le_refl _, Nat.le_refl _, VsrTla.prefix_self _⟩
+    exact ⟨Nat.le_refl _, Nat.le_refl _, prefix_self _⟩
 
 end Vrr

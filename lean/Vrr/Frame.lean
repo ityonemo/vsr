@@ -1,3 +1,5 @@
+module
+
 /-
 What a step preserves for free. Every step changes one replica `p`, only
 adds messages, and only extends view logs. Given the conditions of `Frame`,
@@ -6,13 +8,14 @@ replicas, so each action only has to establish it for `p` and for the
 messages it sends (`inv_of_frame`).
 -/
 
-import Vrr.Invariant
+public import Vrr.Invariant
+
+@[expose] public section
 
 set_option linter.unusedSectionVars false
 
 namespace Vrr
 
-open VsrTla (card update take_eq_of_prefix getElem?_of_prefix prefix_self)
 
 variable {c : Config} {Cmd : Type} [DecidableEq Cmd]
 
