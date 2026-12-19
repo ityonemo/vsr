@@ -127,8 +127,6 @@ defmodule Vsr.Replica do
                 effects: []
               ]
 
-  @durable_fields [:view_number, :status, :last_normal_view, :commit_number, :do_view_change_sent]
-
   @settable_fields [:view_number, :op_number, :commit_number, :last_normal_view, :status]
 
   # Section 1: Public API
@@ -181,14 +179,17 @@ defmodule Vsr.Replica do
   def restore(replica, entries, nil), do: %{replica | log: entries}
 
   def restore(replica, entries, durable) do
-    restored = %{
-      struct!(replica, Map.take(durable, @durable_fields))
-      | log: entries,
-        op_number: length(entries)
+    %{
+      replica
+      | view_number: durable.view_number,
+        status: durable.status,
+        last_normal_view: durable.last_normal_view,
+        do_view_change_sent: durable.do_view_change_sent,
+        log: entries,
+        op_number: length(entries),
+        commit_number: 0
     }
-
-    %{restored | commit_number: 0}
-    |> apply_committed_operations(restored.commit_number, false)
+    |> apply_committed_operations(durable.commit_number, false)
     |> rebuild_client_table()
   end
 

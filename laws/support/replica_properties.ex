@@ -189,6 +189,88 @@ defmodule Vsr.Laws.ReplicaProperties do
            agrees_with_all?(m, rest)
 
   @doc """
+  What the restore law assumes: a replica typed as `Vsr.Replica` builds it,
+  running `Vsr.LawKv`, and what a disk can hold after `persist/4`, which
+  writes the log and the durable state in one atomic write (§8, correction):
+  a proper list of log entries with the durable state last persisted, or no
+  durable state and an empty log for a fresh replica that never persisted.
+  """
+  def restorable?(
+        %Replica{
+          module: Vsr.LawKv,
+          effects: [],
+          log: _,
+          op_number: op_number,
+          commit_number: _,
+          view_number: _,
+          status: _,
+          last_normal_view: _,
+          do_view_change_sent: _,
+          cluster_size: cluster_size,
+          start_view_changes: start_view_changes,
+          client_table: client_table,
+          replicas: %MapSet{map: replica_map},
+          do_view_changes: do_view_changes
+        },
+        entries,
+        durable
+      )
+      when proper_list(entries) and is_integer(cluster_size) and cluster_size >= 1 and
+             proper_list(start_view_changes) and is_map(client_table) and is_map(replica_map) and
+             is_map(do_view_changes),
+      do: durable?(entries, durable, op_number)
+
+  def restorable?(_replica, _entries, _durable), do: false
+
+  defp durable?([], nil, 0), do: true
+
+  defp durable?(
+         _entries,
+         %{
+           view_number: _,
+           status: _,
+           last_normal_view: _,
+           commit_number: commit_number,
+           do_view_change_sent: _
+         },
+         _op_number
+       ),
+       do: is_integer(commit_number) and commit_number >= 0
+
+  defp durable?(_entries, _durable, _op_number), do: false
+
+  @doc """
+  Whether `Vsr.Replica.restore/3` gives back what is on the disk: the log
+  `entries`, an op-number that is its length, and every field of the durable
+  state, or the replica's own when there is none. A restore that raises is a
+  replica that fails to start, which loses nothing, so the law states what
+  holds of every restore that returns.
+  """
+  def restore_exact?(replica, entries, durable) do
+    case safe_restore(replica, entries, durable) do
+      {:ok, restored} ->
+        restored.log == entries and restored.op_number == length(entries) and
+          same_durable?(restored, durable || replica)
+
+      :crashed ->
+        true
+    end
+  end
+
+  defp safe_restore(replica, entries, durable) do
+    {:ok, Replica.restore(replica, entries, durable)}
+  catch
+    _kind, _reason -> :crashed
+  end
+
+  defp same_durable?(restored, durable),
+    do:
+      restored.view_number == durable.view_number and restored.status == durable.status and
+        restored.last_normal_view == durable.last_normal_view and
+        restored.commit_number == durable.commit_number and
+        restored.do_view_change_sent == durable.do_view_change_sent
+
+  @doc """
   Whether the replica `step/2` returns for `event` keeps its counters
   consistent. A step that raises is a crash, so it keeps them vacuously; a
   step that returns must return a replica whose counters are consistent.

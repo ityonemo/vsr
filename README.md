@@ -198,6 +198,10 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   `well_formed?/2` accepts. A step either crashes or returns a replica whose
   `op_number` is the length of its log and whose `commit_number` is between
   zero and `op_number` (I1 and I2 of §3.1). There is no bound on the run.
+  The law `restore_exact` covers any replica and anything a disk can hold
+  after `persist/4`: a restart either crashes or gives back exactly the log
+  on disk, an `op_number` equal to its length, and every field of the
+  durable state (§8, correction).
 
   The precondition takes two facts from the protocol, both consequences of
   S2, which is proved of `Vrr`: the DO-VIEW-CHANGE messages a replica holds

@@ -35,5 +35,10 @@ defmodule Vsr.Laws.ReplicaCountersTest do
       requires: ReplicaProperties.well_formed?(replica, event),
       ensures: ReplicaProperties.step_keeps_counters?(replica, event),
       proof: ~LEAN"exact step_law replica event requires"
+
+    law restore_exact(replica, entries, durable),
+      requires: ReplicaProperties.restorable?(replica, entries, durable),
+      ensures: ReplicaProperties.restore_exact?(replica, entries, durable),
+      proof: ~LEAN"exact restore_law replica entries durable requires"
   end
 end
