@@ -1,110 +1,62 @@
 defmodule SetClusterTest do
+  @moduledoc """
+  The replica of a VSR server starts once the server has both its cluster
+  and its log, and both are set once: membership changes only through the
+  paper's reconfiguration protocol, which VSR does not implement.
+  """
+
   use ExUnit.Case, async: true
 
-  alias TelemetryHelper
-
-  test "set_cluster updates cluster configuration" do
+  setup do
     unique_id = System.unique_integer([:positive])
-    node_id = :"test_node_#{unique_id}"
-
-    # Start VSR with minimal cluster configuration
-    {:ok, pid} =
-      start_supervised(
-        {Vsr.ListKv,
-         [
-           node_id: node_id,
-           # Start with single node
-           cluster_size: 1,
-           # No replicas initially
-           replicas: [],
-           name: node_id
-         ]},
-        id: :"test_node_#{unique_id}"
-      )
-
-    # Verify initial state
-    initial_state = VsrServer.dump(pid)
-    assert initial_state.cluster_size == 1
-    assert MapSet.size(initial_state.replicas) == 0
-
-    # Update cluster configuration
-    node2_id = :"test_node2_#{unique_id}"
-    node3_id = :"test_node3_#{unique_id}"
-
-    assert :ok = VsrServer.set_cluster(pid, node_id, [node2_id, node3_id])
-
-    # Verify updated state
-    updated_state = VsrServer.dump(pid)
-    assert updated_state.cluster_size == 3
-    assert MapSet.size(updated_state.replicas) == 2
-    assert node2_id in updated_state.replicas
-    assert node3_id in updated_state.replicas
+    {:ok, node_id: :"set_cluster_node_#{unique_id}", unique_id: unique_id}
   end
 
-  test "set_cluster can update partial configuration" do
-    unique_id = System.unique_integer([:positive])
-    node_id = :"partial_node_#{unique_id}"
+  test "set_cluster starts the replica of a server that has its log", %{
+    node_id: node_id,
+    unique_id: unique_id
+  } do
+    # ListKv has its log at init; without a cluster the replica waits.
+    pid = start_supervised!({Vsr.ListKv, name: node_id}, id: node_id)
+    assert VsrServer.dump(pid).status == :uninitialized
 
-    # Start VSR with initial configuration
-    {:ok, pid} =
-      start_supervised(
-        {Vsr.ListKv,
-         [
-           node_id: node_id,
-           cluster_size: 2,
-           replicas: [:other_node],
-           name: node_id
-         ]},
-        id: :"partial_node_#{unique_id}"
-      )
+    node2_id = :"set_cluster_node2_#{unique_id}"
+    node3_id = :"set_cluster_node3_#{unique_id}"
+    assert :ok = VsrServer.set_cluster(pid, node_id, [node2_id, node3_id])
 
-    # Update cluster with new replica
-    new_replica = :"new_replica_#{unique_id}"
-    assert :ok = VsrServer.set_cluster(pid, node_id, [:other_node, new_replica])
-
-    # Verify cluster_size changed to 3 (1 current + 2 replicas), replicas updated
-    updated_state = VsrServer.dump(pid)
-    assert updated_state.cluster_size == 3
-    assert :other_node in updated_state.replicas
-    assert new_replica in updated_state.replicas
+    started = VsrServer.dump(pid)
+    assert started.status == :normal
+    assert started.cluster_size == 3
+    assert started.replicas == MapSet.new([node2_id, node3_id])
   end
 
-  test "set_cluster updates cluster configuration asynchronously" do
-    unique_id = System.unique_integer([:positive])
-    node_id = :"async_node_#{unique_id}"
-
-    # Start VSR with minimal cluster configuration
-    {:ok, pid} =
-      start_supervised(
-        {Vsr.ListKv,
-         [
-           node_id: node_id,
-           cluster_size: 1,
-           replicas: [],
-           name: node_id
-         ]},
-        id: :"async_node_#{unique_id}"
+  test "setting the cluster of a server that has one crashes it", %{node_id: node_id} do
+    pid =
+      start_supervised!(
+        Supervisor.child_spec({Vsr.ListKv, node_id: node_id, replicas: [], cluster_size: 1},
+          id: node_id,
+          restart: :temporary
+        )
       )
 
-    # Verify initial state
-    initial_state = VsrServer.dump(pid)
-    assert initial_state.cluster_size == 1
-    assert MapSet.size(initial_state.replicas) == 0
+    ref = Process.monitor(pid)
+    assert :ok = VsrServer.set_cluster(pid, node_id, [:another_node])
 
-    # Update cluster configuration
-    node2_id = :"async_node2_#{unique_id}"
-    node3_id = :"async_node3_#{unique_id}"
+    assert_receive {:DOWN, ^ref, :process, ^pid, {%ArgumentError{}, _stacktrace}}
+  end
 
-    # set_cluster is async (cast), so we can't wait for a specific event
-    # Just give it a small moment to process
-    assert :ok = VsrServer.set_cluster(pid, node_id, [node2_id, node3_id])
-    Process.sleep(10)
+  test "setting the log of a server that has one crashes it", %{node_id: node_id} do
+    pid =
+      start_supervised!(
+        Supervisor.child_spec({Vsr.ListKv, node_id: node_id, replicas: [], cluster_size: 1},
+          id: node_id,
+          restart: :temporary
+        )
+      )
 
-    # Verify updated state
-    updated_state = VsrServer.dump(pid)
-    assert updated_state.cluster_size == 3
-    assert MapSet.size(updated_state.replicas) == 2
-    assert node2_id in updated_state.replicas
-    assert node3_id in updated_state.replicas
+    ref = Process.monitor(pid)
+    assert :ok = VsrServer.set_log(pid, [])
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, {%ArgumentError{}, _stacktrace}}
   end
 end

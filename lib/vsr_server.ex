@@ -730,10 +730,12 @@ defmodule VsrServer do
   @callback load_state(inner_state :: term) :: durable_state() | nil
 
   # The server's state: the replica, which `Vsr.Replica` steps, and what the
-  # server keeps to carry out the replica's effects. It is opaque to the
-  # modules that use VsrServer.
+  # server keeps to carry out the replica's effects. The replica starts once
+  # the server has both its cluster and its log (`started`). It is opaque to
+  # the modules that use VsrServer.
   @opaque state :: %__MODULE__{
             replica: Replica.t(),
+            started: boolean(),
             log: term(),
             persisted: durable_state() | nil,
             heartbeat_interval: timeout(),
@@ -754,6 +756,7 @@ defmodule VsrServer do
                 :heartbeat_timer_ref,
                 :primary_inactivity_timer_ref,
                 :leadership,
+                started: false,
                 heartbeat_interval: 1000,
                 primary_inactivity_timeout: 5000
               ]
@@ -778,7 +781,12 @@ defmodule VsrServer do
   end
 
   @doc """
-  In the case that the cluster cannot be known at boot time, this function may be used to set cluster details.
+  Sets the cluster, when it cannot be known when the server starts. The
+  replica starts once the server has both its cluster and its log.
+
+  The cluster is fixed once set: membership changes only through the
+  paper's reconfiguration protocol, which VSR does not implement. Setting
+  the cluster of a server that has one crashes the server.
   """
   # this API call must be `cast` because it may be sent from within the implementation itself.
   @spec set_cluster(
@@ -791,8 +799,13 @@ defmodule VsrServer do
     do: GenServer.cast(server, {:"$vsr_set_cluster", node_id, replicas, cluster_size})
 
   @doc """
-  In the case that the log cannot be known at boot time (for example, some parameter in the log setup depends
-  on the cluster configuration), this function may be used to set the log.
+  Sets the log, when it cannot be known when the server starts (for example,
+  when its setup depends on the cluster). The replica starts once the server
+  has both its cluster and its log, restored from the log and the durable
+  state `c:load_state/1` reads.
+
+  The log is set once: setting the log of a server that has one crashes the
+  server.
   """
   @spec set_log(server, log :: term()) :: :ok
   def set_log(server, log), do: GenServer.cast(server, {:"$vsr_set_log", log})
@@ -843,14 +856,14 @@ defmodule VsrServer do
 
     case module.init(inner_opts) do
       {:ok, inner} ->
-        # The log is set later (`set_log/2`); no timer runs until then.
+        # The log is set later (`set_log/2`); the replica does not start until then.
         {:ok, put_inner(state, inner)}
 
       {:ok, log, inner} ->
-        {:ok, state |> put_inner(inner) |> install_log(log)}
+        {:ok, state |> put_inner(inner) |> set_log_once(log) |> maybe_start()}
 
       {:ok, log, inner, extra} ->
-        {:ok, state |> put_inner(inner) |> install_log(log), extra}
+        {:ok, state |> put_inner(inner) |> set_log_once(log) |> maybe_start(), extra}
 
       :ignore ->
         :ignore
@@ -886,8 +899,8 @@ defmodule VsrServer do
   end
 
   @impl true
-  def handle_info({:"$vsr", _}, %{replica: %{status: :uninitialized}}),
-    do: raise("vsr message received while uninitialized")
+  def handle_info({:"$vsr", _}, %{started: false}),
+    do: raise("vsr message received before the replica started")
 
   def handle_info({:"$vsr", message}, state), do: step_impl(message, state)
 
@@ -926,13 +939,33 @@ defmodule VsrServer do
 
   defp node_id_impl(state), do: {:reply, state.replica.node_id, state}
 
-  defp set_cluster_impl(node_id, replicas, cluster_size, state) do
+  defp set_cluster_impl(
+         node_id,
+         replicas,
+         cluster_size,
+         %{replica: %{status: :uninitialized}} = state
+       ) do
     replica = Replica.configure(state.replica, node_id, replicas, cluster_size)
     register_cluster(replica)
-    {:noreply, %{state | replica: replica}}
+    {:noreply, maybe_start(%{state | replica: replica})}
   end
 
-  defp set_log_impl(log, state), do: {:noreply, install_log(state, log)}
+  defp set_cluster_impl(_node_id, _replicas, _cluster_size, _state),
+    do: raise(ArgumentError, "the cluster of a VSR server is set once")
+
+  defp set_log_impl(log, state), do: {:noreply, state |> set_log_once(log) |> maybe_start()}
+
+  defp set_log_once(%{log: nil} = state, log) when log != nil, do: %{state | log: log}
+
+  defp set_log_once(_state, _log),
+    do: raise(ArgumentError, "the log of a VSR server is set once, and is not nil")
+
+  # The replica starts once the server has its cluster and its log.
+  defp maybe_start(%{started: false, replica: %{status: status}, log: log} = state)
+       when status != :uninitialized and log != nil,
+       do: install_log(state, log)
+
+  defp maybe_start(%{started: false} = state), do: state
 
   # Steps the replica (`Vsr.Replica.step/2`) and carries out its effects.
   defp step_impl(event, state) do
@@ -976,7 +1009,9 @@ defmodule VsrServer do
 
   # Starts the replica from its disk (SPECIFICATION.md §8, correction): the
   # log, and the durable state `c:load_state/1` reads back. Then its timers
-  # start.
+  # start. With `Replica.new/3` and the state machine of `c:init/1` before
+  # it, this is `Vsr.Laws.ReplicaProperties.reboot/5`, which the proofs
+  # restart replicas with.
   defp install_log(state, log) do
     module = state.replica.module
     durable = module.load_state(state.replica.inner)
@@ -987,7 +1022,7 @@ defmodule VsrServer do
         do: [:restart_heartbeat_timer, :stop_primary_inactivity_timer],
         else: [:stop_heartbeat_timer, :restart_primary_inactivity_timer]
 
-    %{state | replica: replica, log: log, persisted: durable}
+    %{state | replica: replica, log: log, persisted: durable, started: true}
     |> apply_effects(timers)
     |> track_leadership()
   end

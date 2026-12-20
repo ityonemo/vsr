@@ -32,7 +32,7 @@ A distributed consensus system implementing the Viewstamped Replication (VSR) pr
 
 ⚠️ **No Reconfiguration Support**: The implementation assumes a static cluster with fixed membership. Dynamic addition or removal of replicas (reconfiguration protocol from the VSR paper) is not currently supported.
 
-- **Limitation**: Cluster size and membership must be determined at startup and cannot be changed during operation
+- **Limitation**: Cluster size and membership must be determined at startup and cannot be changed during operation. `VsrServer.set_cluster/4` sets the cluster of a server started without one, once; setting it again crashes the server
 - **Workaround**: Plan cluster capacity ahead of time to accommodate expected load
 - **Future Work**: Implement the reconfiguration protocol described in "Viewstamped Replication Revisited"
 
