@@ -10,7 +10,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config} {r₀ : Term}
+variable {c : Vrr.Config} {A : Term → Prop} {r₀ : Term}
 
 /-- The event NEW-STATE `v, cmds, n, k`. Its commit-number is at most its
 op-number, as in every NEW-STATE the model sends. -/
@@ -35,8 +35,9 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (C_le : (s.procs p).commitNum ≤ L.length)
     (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil)
     (sent : .newState v cmds n k p.val ∈ s.msgs) (k_le : k ≤ n)
-    (normal_lnv : (s.procs p).status = .normal → (s.procs p).lastNormalView = (s.procs p).viewNum) :
-    Returns (Post ids p r s) («new_state_impl/2» (disp (depth + 2)) e r) := by
+    (normal_lnv : (s.procs p).status = .normal → (s.procs p).lastNormalView = (s.procs p).viewNum) {G : Prop}
+    (strict : G → Vrr.CmdsOk CmdGood s ∧ Begun r) :
+    Ret G (Post A ids p r s) («new_state_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   obtain ⟨Ll, logged, after⟩ := event.log
@@ -49,8 +50,8 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
   simp only [event.struct, event.view, event.op, logged, abs.view, abs.status, base.op, base.commit, log',
     Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«length/1_list», Erlang.erlang.«-/2_integers»,
     Erlang.erlang.«==/2_integers», Erlang.erlang.«/=/2_integers», Erlang.erlang.«</2_integers»]
-  have unchanged : Returns (Post ids p (.map E) s) (.ok (.map E)) := by
-    simp only [Returns_ok]; exact ⟨s, PostAt.start abs mem effects⟩
+  have unchanged : Ret G (Post A ids p (.map E) s) (.ok (.map E)) := by
+    simp only [Ret_ok]; exact ⟨s, PostAt.start abs mem effects⟩
   have live := abs.live
   by_cases drop : v ≠ (s.procs p).viewNum ∨ n < Ll.length
   · have cond : Except.orElse (Except.ok (if (v : Int) = (s.procs p).viewNum then Term.false else Term.true))
@@ -104,7 +105,9 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
       exact install_post depth named abs mem effects base event.op logged event.commit logAbs (after' _ same)
         (by omega) k_le C_le
         { s.procs p with log := (s.procs p).log ++ cmds, commitNum := max (s.procs p).commitNum k }
-        rfl (by simp [hs]) rfl (normal_lnv hs) rfl rfl rfl (accept _ (Or.inl ⟨hs, by omega, rfl⟩))
+        rfl (by simp [hs]) rfl (normal_lnv hs) rfl rfl rfl (accept _ (Or.inl ⟨hs, by omega, rfl⟩)) fun g =>
+        ⟨fun x hx => (List.mem_append.mp hx).elim (fun h => (strict g).1.log p x h)
+          (fun h => (strict g).1.msg sent x (by simpa [Vrr.Msg.cmds] using h)), (strict g).2⟩
     · have ne : ¬ (n : Int) - Ll.length = L.length := by omega
       simp only [statusTerm_normal, statusTerm_viewChange, status_eq, ne, ↓reduceIte, Term.true, Term.false,
         Except.andAlso_true, Except.andAlso_false, reduceCtorEq, Except.ok_bind]
@@ -124,7 +127,9 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
           status := .normal
           lastNormalView := (s.procs p).viewNum
           commitNum := max (s.procs p).commitNum k } rfl rfl rfl rfl rfl rfl (by rw [List.take_take, Nat.min_self])
-        (accept _ (Or.inr ⟨hs, by omega, rfl⟩))
+        (accept _ (Or.inr ⟨hs, by omega, rfl⟩)) fun g =>
+        ⟨fun x hx => (List.mem_append.mp hx).elim (fun h => (strict g).1.log p x (List.mem_of_mem_take h))
+          (fun h => (strict g).1.msg sent x (by simpa [Vrr.Msg.cmds] using h)), (strict g).2⟩
     · have ne : ¬ (n : Int) - Ll.length = (s.procs p).commitNum := by omega
       simp only [ne, ↓reduceIte, Except.ok_bind]
       simpa using unchanged
@@ -147,14 +152,15 @@ theorem new_state_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs]))
     (s : Vrr.Sys c Term) (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (sent : .newState v cmds n k p.val ∈ s.msgs)
     (normal_lnv : (s.procs p).status = .normal → (s.procs p).lastNormalView = (s.procs p).viewNum) :
-    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧
-      Bound "effects" r' .nil ∧ DiskStep r r' effs := by
+    ∃ s', Steps A p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧
+      Bound "effects" r' .nil ∧ Bound "log_write" r' (.atom "nil") ∧ DiskStep r r' effs := by
   have hC : C = (s.procs p).commitNum := by
     have := bound_unique base.commit abs.commit
     simp only [Term.integer.injEq] at this; omega
   subst hC
   refine refines_at abs ?_ stepped
   rw [route_new_state depth event]
-  exact new_state_post depth event named base C_le abs mem effects sent k_le normal_lnv
+  exact (new_state_post depth event named base C_le abs mem effects sent k_le normal_lnv (G := False)
+    False.elim).returns
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

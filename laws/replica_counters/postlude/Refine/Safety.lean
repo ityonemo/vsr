@@ -16,7 +16,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {A : Term → Prop}
 
 /-- The replica `r` shows the view `v`, the status `st`, the last normal view
 `lnv`, a log of the commands `A` and the commit-number `k`. -/
@@ -193,11 +193,11 @@ theorem cluster_one_history {depth : Nat} {ids : Vrr.Replica c → Term} {cs : C
 
 /-- Steps keep views and commit-numbers from decreasing and committed
 commands growing, for every replica (M1, M2). -/
-theorem Steps.monotone {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} (steps : Steps p s s')
+theorem Steps.monotone {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} (steps : Steps A p s s')
     (reach : Vrr.Reachable s) : Vrr.Monotone s s' := by
   induction steps with
   | refl => exact fun _ => ⟨Nat.le_refl _, Nat.le_refl _, List.prefix_refl _⟩
-  | step step _ ih =>
+  | step step _ _ ih =>
     intro q
     obtain ⟨v₁, k₁, c₁⟩ := Vrr.monotone reach ⟨_, Or.inl step⟩ q
     obtain ⟨v₂, k₂, c₂⟩ := ih (.step reach ⟨_, Or.inl step⟩) q
@@ -212,7 +212,7 @@ theorem cluster_monotone {depth : Nat} {ids : Vrr.Replica c → Term} {cs cs' : 
     (shows : Shows (cs.reps p) v st lnv A k) (shows' : Shows (cs'.reps p) v' st' lnv' A' k') :
     v ≤ v' ∧ k ≤ k' ∧ A.take k <+: A'.take k' := by
   obtain ⟨s, rel⟩ := cluster_refines run
-  obtain ⟨s', rel', q, steps⟩ := cluster_step depth rel step
+  obtain ⟨s', rel', q, _, steps⟩ := cluster_step depth rel step
   obtain ⟨rfl, -, -, rfl, rfl⟩ := shows_procs rel shows
   obtain ⟨rfl, -, -, rfl, rfl⟩ := shows_procs rel' shows'
   exact steps.monotone rel.reach p

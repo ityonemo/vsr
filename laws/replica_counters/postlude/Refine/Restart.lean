@@ -86,7 +86,7 @@ theorem restore_full (depth : Nat) {E D : List (Term × Term)} {l cmds : List Te
         (Ne.symm h₅)).put (Ne.symm h₆)).put (Ne.symm h₇)
   have table₁ : Bound "client_table" v (.map []) := keeps _ (by decide) _ table₀
   refine Returns.bind ((rebuild_keeps (depth + 2) base (Int.le_refl 0)).and
-      (rebuild_table (depth + 2) base table₁ shape₀ logAbs.keyed)) fun v₁ ⟨⟨base₁, keeps₁⟩, T₁, tb₁, ok₁, from₁⟩ => ?_
+      (rebuild_table (depth + 2) base table₁ shape₀ logAbs.keyed).returns) fun v₁ ⟨⟨base₁, keeps₁⟩, T₁, tb₁, ok₁, from₁⟩ => ?_
   -- Nothing is executed yet: the state machine is as it begins, and the table has no results.
   have exec₁ : ExecOk v₁ (cmds.take 0) :=
     ⟨T₁, kv0, tb₁, keeps₁ _ (by decide) _ (keeps _ (by decide) _ inner₀), by simpa using Exec.nil kv0,
@@ -96,7 +96,7 @@ theorem restore_full (depth : Nat) {E D : List (Term × Term)} {l cmds : List Te
         · simp at h2⟩
   have base₁' : Base v₁ l l.length (.integer ((0 : Nat) : Int)) := base₁
   refine ((apply_committed_restore depth base₁ c (Int.natCast_nonneg c)).and
-      (apply_committed_exec depth base₁' logAbs tb₁ ok₁ exec₁ c within _)).mono
+      (apply_committed_exec depth base₁' logAbs tb₁ ok₁ exec₁ c within _ (strict := False.elim)).returns).mono
       fun v₂ ⟨⟨base₂, keeps₂⟩, _, _, ⟨T₂, tb₂, ok₂⟩, exec₂⟩ =>
     ⟨base₂, fun k hk hne x hx => ?_, fun k hk x hx => ?_, ⟨T₂, tb₂, ok₂⟩, by simpa using exec₂⟩
   · simp only [durableKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
@@ -216,7 +216,8 @@ theorem reboot_holds (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     exact this
   refine ⟨⟨abs', Mem.empty s (kept _ _ (by decide) rfl (by decide)) (kept _ _ (by decide) rfl (by decide))
     (kept _ _ (by decide) rfl (by decide)), Named.of_fixed named₀ fun k hk x h => ?_,
-    ⟨k.log, (s.procs p).commitNum, base'⟩, kept _ _ (by decide) rfl (by decide)⟩,
+    ⟨k.log, (s.procs p).commitNum, base'⟩, kept _ _ (by decide) rfl (by decide),
+    kept _ _ (by decide) rfl (by decide)⟩,
     base'.log, Or.inr ⟨D, hD, fun k hk x h => ?_⟩⟩
   · simp only [fixedKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
     refine keeps k ?_ x (bound_unput h ?_) <;> rcases hk with rfl | rfl | rfl | rfl | rfl <;> decide

@@ -133,11 +133,11 @@ theorem prepared_by_quorum (d : Dispatcher) {ids : Vrr.Replica c → Term} {p : 
     (base : Base r L L.length C) {O : List (Term × Term)} (bound : Bound "prepare_oks" r (.map O))
     (oks : ∀ kv ∈ O, ∃ (q : Vrr.Replica c) (n : Nat),
       kv = (ids q, .integer n) ∧ q ≠ p ∧ .prepareOk (s.procs p).viewNum n q.val ∈ s.msgs) :
-    Returns (Prepared s p L.length) («prepared_by/2» d r (.integer c.f)) := by
+    Yields (Prepared s p L.length) («prepared_by/2» d r (.integer c.f)) := by
   obtain ⟨entries, rfl⟩ := base.map
   unfold «prepared_by/2»
   split
-  · simp only [base.op, Except.pure_eq_ok, Returns_ok]
+  · simp only [base.op, Except.pure_eq_ok, Yields_ok]
     exact ⟨L.length, rfl, Nat.le_refl _, .inr (by rename_i h; simp at h; omega)⟩
   rename_i zero
   have one : 1 ≤ c.f := by
@@ -152,7 +152,7 @@ theorem prepared_by_quorum (d : Dispatcher) {ids : Vrr.Replica c → Term} {p : 
   rw [toNat]
   generalize hd : ((Term.sort ((Term.mapEntries O).map Prod.snd)).reverse.drop (c.f - 1)) = dropped
   match dropped, hd with
-  | .nil, _ => simp only [Term.list, List.foldr_nil, Except.pure_eq_ok, Returns_ok]; exact ⟨0, rfl, by omega, .inl rfl⟩
+  | .nil, _ => simp only [Term.list, List.foldr_nil, Except.pure_eq_ok, Yields_ok]; exact ⟨0, rfl, by omega, .inl rfl⟩
   | x :: rest, hd =>
     have count := desc_count one hd
     have mem : x ∈ (Term.mapEntries O).map Prod.snd := by
@@ -162,7 +162,7 @@ theorem prepared_by_quorum (d : Dispatcher) {ids : Vrr.Replica c → Term} {p : 
     obtain ⟨kv, hkv, rfl⟩ := List.mem_map.mp mem
     obtain ⟨q, n, rfl, -⟩ := oks kv (Term.mem_of_mem_mapEntries hkv)
     simp only [Term.list, List.foldr_cons, base.op, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«min/2_integers»]
-    simp only [Returns_ok]
+    simp only [Yields_ok]
     refine ⟨min n L.length, by simp only [Term.integer.injEq]; omega, by omega, .inr ?_⟩
     exact Nat.le_trans count (oks_card named oks (by omega))
 

@@ -15,7 +15,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {A : Term → Prop}
 
 /-- The code's cluster: for each of the model's replicas, the configuration
 `{node_id, replicas, cluster_size}` a server starts it with, the replica, and
@@ -127,20 +127,20 @@ structure ClusterRel (d : Dispatcher) (ids : Vrr.Replica c → Term) (cs : Clust
 
 /-- Steps keep every replica's committed commands a prefix of its later ones
 (M2). -/
-theorem Steps.committed {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} (steps : Steps p s s')
+theorem Steps.committed {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} (steps : Steps A p s s')
     (reach : Vrr.Reachable s) : ∀ q, Vrr.committed (s.procs q) <+: Vrr.committed (s'.procs q) := by
   induction steps with
   | refl => exact fun _ => List.prefix_refl _
-  | step step _ ih =>
+  | step step _ _ ih =>
     intro q
     exact ((Vrr.monotone reach ⟨_, Or.inl step⟩ q).2.2).trans (ih (.step reach ⟨_, Or.inl step⟩) q)
 
 /-- Steps of `p` only add messages, and change only `p`. -/
-theorem Steps.frame {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} (steps : Steps p s s') (reach : Vrr.Reachable s) :
+theorem Steps.frame {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} (steps : Steps A p s s') (reach : Vrr.Reachable s) :
     (∀ M ∈ s.msgs, M ∈ s'.msgs) ∧ ∀ q, q ≠ p → s'.procs q = s.procs q := by
   induction steps with
   | refl => exact ⟨fun _ h => h, fun _ _ => rfl⟩
-  | step step _ ih =>
+  | step step _ _ ih =>
     obtain ⟨grow, same⟩ := Vrr.step_frame reach step
     obtain ⟨grow', same'⟩ := ih (.step reach ⟨_, Or.inl step⟩)
     exact ⟨fun M h => grow' M (grow M h), fun q hq => (same' q hq).trans (same q hq)⟩
@@ -150,7 +150,7 @@ unchanged. -/
 theorem Holds.frame {d : Dispatcher} {ids : Vrr.Replica c → Term} {q : Vrr.Replica c} {r : Term}
     {s s' : Vrr.Sys c Term} (holds : Holds d ids q r s) (grow : ∀ M ∈ s.msgs, M ∈ s'.msgs)
     (same : s'.procs q = s.procs q) : Holds d ids q r s' :=
-  ⟨same ▸ holds.abs, holds.mem.mono (by rw [same]) grow, holds.named, holds.base, holds.effects⟩
+  ⟨same ▸ holds.abs, holds.mem.mono (by rw [same]) grow, holds.named, holds.base, holds.effects, holds.write⟩
 
 /-- The code names the replicas apart. -/
 theorem Named.inj {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
@@ -184,7 +184,7 @@ if `p` holds of `s'`, `k` holds `r`, `s'` has the sends, and the replies
 answer their requests in `p`'s committed commands. -/
 theorem cluster_rel_update {d : Dispatcher} {ids : Vrr.Replica c → Term} {cs : Cluster c} {s s' : Vrr.Sys c Term}
     {p : Vrr.Replica c} {r : Term} {k : Disk} {X : List (Term × Term)}
-    (rel : ClusterRel d ids cs s) (steps : Steps p s s') (reach' : Vrr.Reachable s')
+    (rel : ClusterRel d ids cs s) (steps : Steps A p s s') (reach' : Vrr.Reachable s')
     (holds' : Holds d ids p r s') (disk' : DiskOf r k)
     (sent : ∀ to m, (to, m) ∈ X → ∀ tag ∈ modelled, Bound "__struct__" m (.atom tag) →
       ∃ M, MsgAbs ids to m M ∧ M ∈ s'.msgs) {Y : List (Term × Term)}
@@ -220,7 +220,7 @@ step, of the state before the step, with none of its sends; after it, of the
 state after the step, with some of its sends. -/
 theorem cluster_step (depth : Nat) {ids : Vrr.Replica c → Term} {cs cs' : Cluster c} {s : Vrr.Sys c Term}
     (rel : ClusterRel (disp (depth + 2)) ids cs s) (step : ClusterStep (disp (depth + 2)) ids cs cs') :
-    ∃ s', ClusterRel (disp (depth + 2)) ids cs' s' ∧ ∃ p, Steps p s s' := by
+    ∃ s', ClusterRel (disp (depth + 2)) ids cs' s' ∧ ∃ p e, Steps (Asked e) p s s' := by
   have handled : ∀ {p : Vrr.Replica c} {e : Term}, Delivered ids p cs.net e → Handled ids p s e := by
     intro p e delivered
     cases delivered with
@@ -238,7 +238,7 @@ theorem cluster_step (depth : Nat) {ids : Vrr.Replica c → Term} {cs cs' : Clus
     obtain rfl := list_inj hE
     obtain rfl := list_inj hE'
     exact ⟨s', cluster_rel_update rel steps reach' holds' (disk _ (rel.disk _)).1
-      (fun to m h => ok to m (mem_sends h)) (fun client m h => answers client m (mem_replies h)), _, steps⟩
+      (fun to m h => ok to m (mem_sends h)) (fun client m h => answers client m (mem_replies h)), _, _, steps⟩
   | crash i delivered stepped rebooted =>
     obtain ⟨s', steps, reach', holds', ⟨E', hE, ok, answers⟩, ⟨E'', hE', disk⟩⟩ :=
       step_refines depth rel.reach (rel.holds _) (handled delivered) stepped
@@ -247,8 +247,8 @@ theorem cluster_step (depth : Nat) {ids : Vrr.Replica c → Term} {cs cs' : Clus
     obtain ⟨r₀, fresh, named₀⟩ := rel.born _
     rcases Nat.eq_zero_or_pos i with rfl | pos
     · obtain ⟨holds'', disk''⟩ := reboot_holds depth rel.reach fresh named₀ (rel.holds _) (rel.disk _) rebooted
-      exact ⟨s, cluster_rel_update rel .refl rel.reach holds'' disk'' (fun to m h => by simp [sends] at h)
-        (fun client m h => by simp [replies] at h), ⟨0, c.n_pos⟩, .refl⟩
+      exact ⟨s, cluster_rel_update (A := fun _ => False) rel .refl rel.reach holds'' disk'' (fun to m h => by simp [sends] at h)
+        (fun client m h => by simp [replies] at h), ⟨0, c.n_pos⟩, .atom "nil", .refl⟩
     · obtain ⟨written, part⟩ := disk _ (rel.disk _)
       have rebooted' := rebooted
       unfold Reboots at rebooted'
@@ -257,15 +257,15 @@ theorem cluster_step (depth : Nat) {ids : Vrr.Replica c → Term} {cs cs' : Clus
       rw [part i pos]
       exact ⟨s', cluster_rel_update rel steps reach' holds'' disk''
         (fun to m h => ok to m (List.mem_of_mem_take (mem_sends h)))
-        (fun client m h => answers client m (List.mem_of_mem_take (mem_replies h))), _, steps⟩
+        (fun client m h => answers client m (List.mem_of_mem_take (mem_replies h))), _, _, steps⟩
   | restart rebooted =>
     obtain ⟨r₀, fresh, named₀⟩ := rel.born _
     obtain ⟨holds'', disk''⟩ := reboot_holds depth rel.reach fresh named₀ (rel.holds _) (rel.disk _) rebooted
-    have rel' := cluster_rel_update (X := []) (Y := []) rel .refl rel.reach holds'' disk''
+    have rel' := cluster_rel_update (A := fun _ => False) (X := []) (Y := []) rel .refl rel.reach holds'' disk''
       (fun to m h => by simp at h) fun client m h => by simp at h
     have same : ∀ {p : Vrr.Replica c}, Vrr.update cs.disks p (cs.disks p) = cs.disks := by
       intro p; funext q; by_cases hq : q = p <;> simp [Vrr.update, hq]
-    exact ⟨s, by simpa [same] using rel', ⟨0, c.n_pos⟩, .refl⟩
+    exact ⟨s, by simpa [same] using rel', ⟨0, c.n_pos⟩, .atom "nil", .refl⟩
 
 /-- The runs of the cluster: from replicas as servers first start them (each
 `fresh/3` of its configuration, which names the others as the model does),

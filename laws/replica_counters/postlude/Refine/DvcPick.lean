@@ -102,13 +102,14 @@ rank (§6.3). -/
 theorem best_fold (depth : Nat) {ids : Vrr.Replica c → Term} {w : Nat} {msgs : List (Vrr.Msg Term)} :
     ∀ (rest : List Term) (Qr : List (Vrr.Msg Term)) (acc : Term) (Ma : Vrr.Msg Term),
       Pairs (DvcRel ids w msgs) rest Qr → DvcRel ids w msgs acc Ma →
-      Returns (fun b => ∃ Mb, DvcRel ids w msgs b Mb ∧ (Mb = Ma ∨ Mb ∈ Qr) ∧ RankLE (rank Ma) (rank Mb) ∧
+      Yields (fun b => ∃ Mb, DvcRel ids w msgs b Mb ∧ (Mb = Ma ∨ Mb ∈ Qr) ∧ RankLE (rank Ma) (rank Mb) ∧
           ∀ M ∈ Qr, RankLE (rank M) (rank Mb))
         (Elixir.Enum.«-reduce/3-lists^foldl/2-/3» (disp depth) (Term.list rest) acc bestFn)
   | [], [], acc, Ma, _, hacc => by
     unfold Elixir.Enum.«-reduce/3-lists^foldl/2-/3»
-    simp only [Term.list, Erlang.erlang.«is_function/2»]
-    split <;> simp_all [Erlang.erlang.«error/2»] <;> exact ⟨Ma, hacc, rfl, RankLE.refl _⟩
+    simp only [Term.list, show Erlang.erlang.«is_function/2» bestFn (.integer 2) = .ok Term.true from rfl,
+      Except.guard_ok, Term.true, Yields_pure]
+    exact ⟨Ma, hacc, .inl rfl, RankLE.refl _, by simp⟩
   | x :: rest, Mx :: Qr, acc, Ma, .cons hx hrest, hacc => by
     unfold Elixir.Enum.«-reduce/3-lists^foldl/2-/3»
     simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-best_do_view_change/1-fun-0-/2».pure]
@@ -142,12 +143,12 @@ abbrev commitFn : Term := .function false "Elixir.Vsr.Replica" "-maybe_start_vie
 /-- Folding `max` over the commit-numbers gives the model's largest one (§6.3). -/
 theorem commit_fold (depth : Nat) {ids : Vrr.Replica c → Term} {w : Nat} {msgs : List (Vrr.Msg Term)} :
     ∀ (ms : List Term) (Q : List (Vrr.Msg Term)) (a : Nat), Pairs (DvcRel ids w msgs) ms Q →
-      Returns (· = .integer (((Q.map Vrr.dvcCommit).foldl max a : Nat) : Int))
+      Yields (· = .integer (((Q.map Vrr.dvcCommit).foldl max a : Nat) : Int))
         (Elixir.Enum.«-reduce/3-lists^foldl/2-/3» (disp depth) (Term.list ms) (.integer a) commitFn)
   | [], [], a, _ => by
     unfold Elixir.Enum.«-reduce/3-lists^foldl/2-/3»
-    simp only [Term.list, Erlang.erlang.«is_function/2»]
-    split <;> simp_all [Erlang.erlang.«error/2»]
+    simp only [Term.list, show Erlang.erlang.«is_function/2» commitFn (.integer 2) = .ok Term.true from rfl,
+      Except.guard_ok, Term.true, Yields_pure, List.map_nil, List.foldl_nil]
   | x :: ms, M :: Q, a, .cons hx rest => by
     unfold Elixir.Enum.«-reduce/3-lists^foldl/2-/3»
     simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-maybe_start_view/1-fun-0-/2».pure]

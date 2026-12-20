@@ -19,7 +19,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {A : Term → Prop}
 
 /-- The events `step/2` handles (`route/2`), each a message on the network or
 one of the replica's timers. A client's REQUEST and GET-REQUEST-NUMBER are not
@@ -71,6 +71,8 @@ structure Holds (d : Dispatcher) (ids : Vrr.Replica c → Term) (p : Vrr.Replica
   named : Named d ids p r
   base : ∃ (L : List Term) (C : Nat), Base r L L.length (.integer C)
   effects : Bound "effects" r .nil
+  /-- The replica's last write has been carried out. -/
+  write : Bound "log_write" r (.atom "nil")
 
 /-- A replica that keeps the fixed keys of one with consistent counters, and
 that the model abstracts, has consistent counters. -/
@@ -89,8 +91,13 @@ theorem base_of_abs {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.
     fixed _ (by simp [fixedKeys]) _ base.module, ⟨n, fixed _ (by simp [fixedKeys]) _ size, one⟩,
     ⟨_, votes⟩, ⟨T, table⟩, ⟨R, M, fixed _ (by simp [fixedKeys]) _ replicas, shape⟩, ⟨D, dvcs⟩⟩
 
+/-- The command a REQUEST `e` asks for: the only command a step on `e` brings
+in (§5.2). -/
+def Asked (e cmd : Term) : Prop := ∃ client op q, RequestEvent e client op q ∧ cmd = .tuple #[client, q, op]
+
 /-- A step of the replica `p`, from a reachable state of the model that it
-holds of, refines the model: the model reaches, by steps of `p`, a state that
+holds of, refines the model: the model reaches, by steps of `p` that bring in
+only the command `e` asks for, if any, a state that
 the new replica holds of, in which every message the step sends is on the
 network; and its one write to disk keeps a disk that held `r` holding the
 replica, after any of its effects but none (§8). -/
@@ -98,15 +105,15 @@ theorem step_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     {s : Vrr.Sys c Term} {r e r' effs : Term}
     (reach : Vrr.Reachable s) (holds : Holds (disp (depth + 2)) ids p r s) (event : Handled ids p s e)
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
-    ∃ s', Steps p s s' ∧ Vrr.Reachable s' ∧ Holds (disp (depth + 2)) ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧
+    ∃ s', Steps (Asked e) p s s' ∧ Vrr.Reachable s' ∧ Holds (disp (depth + 2)) ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧
       DiskStep r r' effs := by
-  obtain ⟨abs, mem, named, ⟨L, C, base⟩, effects⟩ := holds
+  obtain ⟨abs, mem, named, ⟨L, C, base⟩, effects, -⟩ := holds
   obtain ⟨VL, inv⟩ := Vrr.reachable_inv reach
-  suffices h : ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧
-      FixedKeys r r' ∧ Bound "effects" r' .nil ∧ DiskStep r r' effs by
-    obtain ⟨s', steps, abs', mem', sent', fixed, effects', disk⟩ := h
+  suffices h : ∃ s', Steps (Asked e) p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧
+      FixedKeys r r' ∧ Bound "effects" r' .nil ∧ Bound "log_write" r' (.atom "nil") ∧ DiskStep r r' effs by
+    obtain ⟨s', steps, abs', mem', sent', fixed, effects', write', disk⟩ := h
     exact ⟨s', steps, steps.reachable reach,
-      ⟨abs', mem', named.of_fixed fixed, base_of_abs base fixed abs' mem' effects', effects'⟩, sent', disk⟩
+      ⟨abs', mem', named.of_fixed fixed, base_of_abs base fixed abs' mem' effects', effects', write'⟩, sent', disk⟩
   have C_le : C ≤ L.length := by
     have hC := bound_unique base.commit abs.commit
     simp only [Term.integer.injEq] at hC
@@ -115,7 +122,7 @@ theorem step_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     have := inv.commit_le p
     rw [hL, logAbs.length]; omega
   cases event with
-  | request event => exact request_refines depth event named base effects C_le stepped s abs mem (by simp)
+  | request event => exact request_refines depth event named base effects C_le ⟨_, _, _, event, rfl⟩ stepped s abs mem (by simp)
   | getRequestNumber struct => exact get_request_number_refines depth struct effects stepped s abs mem (by simp)
   | prepare event sent =>
     obtain ⟨-, -, -, -, lt, -⟩ := inv.msg_inv _ sent

@@ -11,7 +11,7 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config} {r₀ : Term}
+variable {c : Vrr.Config} {A : Term → Prop} {r₀ : Term}
 
 theorem LogAbs.mem : ∀ {m : Nat} {L cmds : List Term} {cmd : Term}, LogAbs m L cmds → cmd ∈ cmds →
     ∃ n e, e ∈ L ∧ Entry n e cmd
@@ -66,15 +66,23 @@ structure RequestEvent (e client op q : Term) : Prop where
 /-- Emitting an effect whose REPLYs answer their requests in the committed
 commands. -/
 theorem emit_emits {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} {v x : Term}
-    (post : PostAt ids p r₀ s s' v)
+    (post : PostAt A ids p r₀ s s' v)
     (emits : Emits (fun client m => Answers client m (Vrr.committed (s'.procs p))) x) :
-    Returns (PostAt ids p r₀ s s') (Elixir.Vsr.Replica.«emit/2» v x) := by
+    Yields (PostAt A ids p r₀ s s') (Elixir.Vsr.Replica.«emit/2» v x) := by
   obtain ⟨steps, abs, mem, fixed, L, effects, ok⟩ := post
   obtain ⟨E, rfl⟩ := abs.map
   unfold Elixir.Vsr.Replica.«emit/2»
   simp only [effects, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok,
-    Term.true, update_bound effects, Returns_ok]
+    Term.true, update_bound effects, Yields_ok]
   exact ⟨steps, abs.put _, mem.put _, fixed.put _, x :: L, Bound.put_same, ok.emits emits⟩
+
+/-- What the normal primary did on a new REQUEST for `cmd` (§5.2): its
+op-number is one past its log, and it sent PREPARE of `cmd` at that op to every
+other replica. -/
+def ReqDid (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (ps : Vrr.ProcState Term) (cmd v : Term) : Prop :=
+  Bound "op_number" v (.integer (ps.log.length + 1)) ∧ Bound "view_number" v (.integer ps.viewNum) ∧
+    Bound "status" v (statusTerm ps.status) ∧ ∃ m, (∀ to, MsgAbs ids to m (.prepare ps.viewNum cmd (ps.log.length + 1) ps.commitNum)) ∧
+      ∀ q, q ≠ p → Has (sendTerm (ids q) m) v
 
 open Elixir.Vsr.Replica in
 /-- §5.2: the primary appends a new request and sends PREPARE, then commits if
@@ -86,8 +94,10 @@ theorem new_request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.R
     (mem : Mem ids p (.map E) s) (effects : Bound "effects" (.map E) .nil)
     (normal : (s.procs p).status = .normal) (primary : p = Vrr.primary c (s.procs p).viewNum)
     (new : Term.tuple #[client, q, op] ∉ (s.procs p).log)
-    (C_le : (s.procs p).commitNum ≤ (s.procs p).log.length) :
-    Returns (Post ids p (.map E) s) («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := by
+    (C_le : (s.procs p).commitNum ≤ (s.procs p).log.length) (asked : A (.tuple #[client, q, op])) {G : Prop}
+    (strict : G → Vrr.CmdsOk CmdGood s ∧ Begun (.map E) ∧ GoodOp op) :
+    Ret G (fun v => Post A ids p (.map E) s v ∧ ReqDid ids p (s.procs p) (.tuple #[client, q, op]) v)
+      («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := by
   obtain ⟨L', log', logAbs⟩ := abs.log
   have hL : L = L' := list_inj (bound_unique base.log log')
   subst hL
@@ -104,9 +114,11 @@ theorem new_request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.R
   rw [list_inj (bound_unique lb base.log)] at okT
   have keyedE : Keyed entry := ⟨client, q, by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup],
     by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup]⟩
-  refine Returns.bind ((Returns.and (append_keeps base opn) (append_table base tb okT opn keyedE)).and
-      (append_written base opn (Fixed.refl _).2))
-    fun v₁ ⟨⟨⟨base₁, keeps₁⟩, T₁, tb₁, ok₁, from₁⟩, written₁⟩ => ?_
+  have app := ((append_keeps base opn).and (append_table base tb okT opn keyedE)).and
+    (append_written base opn (Fixed.refl _).2)
+  refine Ret.bind (Ret.intro app fun g => ?_) fun v₁ ⟨⟨⟨base₁, keeps₁⟩, T₁, tb₁, ok₁, from₁⟩, written₁⟩ => ?_
+  · obtain ⟨W, W', hw, pend⟩ := (Fixed.refl (Term.map E)).pending (strict g).2.1 entry
+    exact ((append_yields base tb okT opn keyedE hw pend).and_returns app).mono fun _ h => h.2
   let cmd : Term := .tuple #[client, q, op]
   have entryAbs : Entry (L.length + 1) entry cmd :=
     ⟨client, q, op, by simpa using opn, by simp [entry, Bound, Term.getMapKeys_map, Term.mapLookup],
@@ -134,15 +146,15 @@ theorem new_request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.R
     (by simp [appendKeys]) (by simp [appendKeys])
   have mem₁ : Mem ids p v₁ s₁ := (mem.keep keeps₁ (by simp [memKeys, appendKeys])).mono
     (by rw [same]) fun _ h => List.mem_append_left _ h
-  have post₁ : PostAt ids p (.map E) s s₁ v₁ :=
-    ⟨.step step .refl, by rw [same]; exact abs₁, mem₁, ⟨(FixedKeys.refl _).keep keeps₁ (by simp [appendKeys, fixedKeys]), written₁⟩,
+  have post₁ : PostAt A ids p (.map E) s s₁ v₁ :=
+    ⟨.step step (Vrr.CmdsFrom.request step (by rw [same]) asked) .refl, by rw [same]; exact abs₁, mem₁, ⟨(FixedKeys.refl _).keep keeps₁ (by simp [appendKeys, fixedKeys]), written₁⟩,
       [], keep _ _ (by simp [appendKeys]) effects,
       SendsOk.nil _ _ _⟩
   have len₁ : ((L ++ [entry]).length : Int) = (L.length : Int) + 1 := by simp
   obtain ⟨E₁, rfl⟩ := base₁.map
   simp only [abs₁.view, base₁.op, base₁.commit, Except.pure_eq_ok, Except.ok_bind]
-  refine Returns.bind (Returns.and (broadcast_post (depth + 2) post₁ base₁ (M := M) (fun to => ?_) (by simp [s₁]))
-    (broadcast_keeps (depth + 2) base₁)) fun v₂ ⟨post₂, base₂, keeps₂⟩ => ?_
+  refine Ret.bind (Yields.ret (broadcast_did (depth + 2) post₁ base₁ named₁ (M := M) (fun to => ?_) (by simp [s₁])))
+    fun v₂ ⟨post₂, base₂, keeps₂, _, m, mabs, has₂⟩ => ?_
   · refine Or.inl ⟨ps.viewNum, cmd, ps.log.length + 1, ps.commitNum, ?_, ?_, ?_, ?_, rfl⟩
     · simp [Bound, Term.getMapKeys_map, Term.mapLookup]
     · simp [Bound, Term.getMapKeys_map, Term.mapLookup, ps₁]
@@ -150,8 +162,21 @@ theorem new_request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.R
         simp [Bound, Term.getMapKeys_map, Term.mapLookup, ← hlen, ps]
     · simp [Bound, Term.getMapKeys_map, Term.mapLookup, ps₁, ps]
   obtain ⟨E₂, rfl⟩ := base₂.map
-  refine commit_prepared_post (L := L ++ [entry]) depth post₂ (named₁.keep keeps₂ (by simp [emitKeys]) (by simp [emitKeys])
-    (by simp [emitKeys])) ?_ (by rw [same]; exact normal) (by rw [same]; exact primary.symm)
+  refine (commit_prepared_post (L := L ++ [entry]) depth post₂ (named₁.keep keeps₂ (by simp [emitKeys]) (by simp [emitKeys])
+    (by simp [emitKeys])) ?_ (by rw [same]; exact normal) (by rw [same]; exact primary.symm) fun g =>
+    (strict g).1.step step fun _ x hx => by
+      rw [same] at hx
+      rcases List.mem_append.mp hx with hx | hx
+      · exact (strict g).1.log p x hx
+      · simp only [List.mem_singleton] at hx
+        exact ⟨client, q, op, hx, (strict g).2.2⟩) |>.mono fun v ⟨post, grows, opn, kept, _⟩ =>
+          ⟨post, by rw [show ((s.procs p).log.length : Int) + 1 = ((L ++ [entry]).length : Int) by
+            simp [hlen]]; exact opn,
+            kept _ (by simp [committedKeys]) _ (keeps₂ _ (by simp [emitKeys]) _
+              (keeps₁ _ (by simp [appendKeys]) _ abs.view)),
+            kept _ (by simp [committedKeys]) _ (keeps₂ _ (by simp [emitKeys]) _
+              (keeps₁ _ (by simp [appendKeys]) _ abs.status)),
+            m, mabs, fun x hx => (has₂ x hx).grow grows⟩
   rw [same]
   show Base _ (L ++ [entry]) _ (.integer (s.procs p).commitNum)
   rw [len₁]
@@ -163,8 +188,11 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     (event : RequestEvent e client op q) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) (bound : Bound "client_table" r (.map T)) (table : TableOk T L)
-    (C_le : (s.procs p).commitNum ≤ (s.procs p).log.length) :
-    Returns (Post ids p r s) («request_impl/2» (disp (depth + 2)) e r) := by
+    (C_le : (s.procs p).commitNum ≤ (s.procs p).log.length) (asked : A (.tuple #[client, q, op])) {G : Prop}
+    (strict : G → Vrr.CmdsOk CmdGood s ∧ Begun r ∧ GoodOp op) :
+    Ret G (fun v => Post A ids p r s v ∧ ((s.procs p).status = .normal → p = Vrr.primary c (s.procs p).viewNum →
+      Term.mapLookup T client = none → ReqDid ids p (s.procs p) (.tuple #[client, q, op]) v))
+      («request_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   unfold «request_impl/2»
@@ -173,8 +201,8 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   case neg =>
     have no := decide_eq_false np
     have member : (Term.atom "false").isMember [Term.atom "false", Term.atom "nil"] = .atom "true" := by rfl
-    simp only [no, boolTerm, member, Except.guard_ok, Term.true, Except.pure_eq_ok, Returns_ok]
-    exact ⟨s, PostAt.start abs mem effects⟩
+    simp only [no, boolTerm, member, Except.guard_ok, Term.true, Except.pure_eq_ok, Ret_ok]
+    exact ⟨⟨s, PostAt.start abs mem effects⟩, fun h1 h2 => absurd ⟨h1, h2⟩ np⟩
   have yes := decide_eq_true np
   have member : (Term.atom "true").isMember [Term.atom "false", Term.atom "nil"] = .atom "false" := by rfl
   simp only [yes, boolTerm, member, Except.guard_ok]
@@ -186,15 +214,19 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   subst hL
   have newPost : (Term.mapLookup T client = none ∨ ∃ rec res : Term,
       Term.mapLookup T client = some (.tuple #[rec, res]) ∧ Erlang.erlang.«</2» rec q = .ok Term.true) →
-      Returns (Post ids p (.map E) s) («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := fun later =>
-    new_request_post depth event named base abs mem effects np.1 np.2 (fresh table logAbs later) C_le
-  have unchanged : Returns (Post ids p (.map E) s) (.ok (.map E)) := by
-    simp only [Returns_ok]; exact ⟨s, PostAt.start abs mem effects⟩
+      Ret G (fun v => Post A ids p (.map E) s v ∧ ReqDid ids p (s.procs p) (.tuple #[client, q, op]) v)
+        («process_new_request/2» (disp (depth + 2)) (.map Ev) (.map E)) := fun later =>
+    new_request_post depth event named base abs mem effects np.1 np.2 (fresh table logAbs later) C_le asked strict
+  have unchanged : ∀ v, Term.mapLookup T client = some v → Ret G (fun v => Post A ids p (.map E) s v ∧
+      ((s.procs p).status = .normal → p = Vrr.primary c (s.procs p).viewNum →
+        Term.mapLookup T client = none → ReqDid ids p (s.procs p) (.tuple #[client, q, op]) v)) (.ok (.map E)) := by
+    intro v found
+    simp only [Ret_ok]; exact ⟨⟨s, PostAt.start abs mem effects⟩, fun _ _ h => by simp [found] at h⟩
   cases found : Term.mapLookup T client with
   | none =>
     simp only [Except.ok_bind]
     unfold «primary_request/3»
-    exact newPost (.inl found)
+    exact (newPost (.inl found)).mono fun _ ⟨post, did⟩ => ⟨post, fun _ _ _ => did⟩
   | some v =>
     obtain ⟨rec, res, rfl, kind⟩ := table.1 _ _ found
     simp only [Except.pure_eq_ok, Except.ok_bind]
@@ -203,7 +235,7 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     simp only [Erlang.erlang.«map_get/2», request, Except.ok_bind, Except.tryWith_ok, Except.pure_eq_ok]
     rcases Erlang.erlang.«</2_trichotomy» q rec with older | same | later
     · simp only [older, Except.guard_ok]
-      exact unchanged
+      exact (unchanged _ found).mono fun _ h => ⟨h.1, fun _ _ e => by simp at e⟩
     · have notOlder : Erlang.erlang.«</2» q rec = .ok Term.false := by
         simp only [Erlang.erlang.«</2», Erlang.erlang.«==/2», Term.equal_eq_decide, decide_eq_true_eq] at same ⊢
         split at same
@@ -212,7 +244,7 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
       simp only [notOlder, Term.false, Except.guard_ok]
       rcases kind with rfl | ⟨x, rfl⟩
       · simp only [request, Except.pure_eq_ok, Except.ok_bind, same, Except.guard_ok, Except.tryWith_ok]
-        exact unchanged
+        exact (unchanged _ found).mono fun _ h => ⟨h.1, fun _ _ e => by simp at e⟩
       · simp only [request, event.client, event.request, Except.pure_eq_ok, Except.ok_bind, same,
           Except.guard_ok, Except.tryWith_ok]
         unfold «emit_reply/4»
@@ -224,8 +256,8 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
         simp only at sameE h2
         subst h2
         have answer := (answers key rec x he).congr sameE
-        refine (emit_emits (PostAt.start abs mem effects) ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h,
-          fun cl m h _ => ?_⟩).mono fun _ h => h.post
+        refine Yields.ret <| (emit_emits (PostAt.start abs mem effects) ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h,
+          fun cl m h _ => ?_⟩).mono fun _ h => ⟨h.post, fun _ _ h => by simp at h⟩
         simp only [Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, and_true, true_and] at h
         obtain ⟨rfl, rfl⟩ := h
         exact ⟨rec, x, by simp [Bound, Term.getMapKeys_map, Term.mapLookup],
@@ -235,7 +267,8 @@ theorem request_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
       rcases kind with rfl | ⟨x, rfl⟩ <;>
         simp only [request, Except.pure_eq_ok, Except.ok_bind, notSame, Term.false, Except.guard_ok,
           Except.tryWith_ok] <;>
-        exact newPost (.inr ⟨rec, _, found, later⟩)
+        exact (newPost (.inr ⟨rec, _, found, later⟩)).mono fun _ ⟨post, _⟩ =>
+          ⟨post, fun _ _ h => by simp at h⟩
 
 open Elixir.Vsr.Replica in
 theorem route_request (depth : Nat) {r e client op q : Term} (event : RequestEvent e client op q) :
@@ -245,13 +278,14 @@ theorem route_request (depth : Nat) {r e client op q : Term} (event : RequestEve
   simp only [event.struct]
 
 /-- A step on REQUEST refines the model, given a client table that agrees
-with the log. -/
+with the log, by steps that bring in only its command, if any. -/
 theorem request_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {r e r' effs client op q : Term} {L : List Term} {C : Nat}
     (event : RequestEvent e client op q) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer C)) (effects : Bound "effects" r .nil) (C_le : C ≤ L.length)
+    (asked : A (.tuple #[client, q, op]))
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
-    Refines ids p [] r r' effs :=
+    Refines A ids p [] r r' effs :=
   refines_of_route (fun s abs mem _ => by
     obtain ⟨T, Lt, bound, lb, table⟩ := abs.table
     rw [list_inj (bound_unique lb base.log)] at table
@@ -263,7 +297,7 @@ theorem request_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
     have hL := list_inj (bound_unique base.log log')
     subst hL
     rw [route_request depth event]
-    exact request_post depth event named base abs mem effects bound table
-      (by rw [← logAbs.length]; exact C_le)) stepped
+    exact (request_post depth event named base abs mem effects bound table
+      (by rw [← logAbs.length]; exact C_le) asked (G := False) False.elim).returns.mono fun _ h => h.1) stepped
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

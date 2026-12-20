@@ -224,7 +224,7 @@ theorem fresh_holds (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replic
     ⟨[], 0, key _ _ rfl (by decide), log, key _ _ rfl (by decide), key _ _ rfl (by decide), ⟨[], key _ _ rfl (by decide)⟩,
       key _ _ rfl (by decide), ⟨c.n, size, by have := c.n_pos; omega⟩, ⟨[], key _ _ rfl (by decide)⟩,
       ⟨[], key _ _ rfl (by decide)⟩, ⟨R, M, replicas, shape⟩, ⟨[], key _ _ rfl (by decide)⟩⟩,
-    key _ _ rfl (by decide)⟩
+    key _ _ rfl (by decide), key _ _ rfl (by decide)⟩
 
 theorem returns_of {P : Term → Prop} {x : Except Exception Term} (total : Returns (fun _ => True) x)
     (ok : ∀ v, x = .ok v → P v) : Returns P x := by

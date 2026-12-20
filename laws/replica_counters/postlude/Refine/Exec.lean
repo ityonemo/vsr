@@ -129,10 +129,76 @@ inductive Ran : Term → List Term → List Term → Term → Prop
       Bound "operation" e op → Elixir.Vsr.LawKv.«handle_commit/2» op I = .ok (.tuple #[I', x]) →
       Ran I' es ys I'' → Ran I (e :: es) (.tuple #[e, x] :: ys) I''
 
+/-- An operation `Vsr.LawKv` executes: a read, a write or a compare-and-swap.
+It raises on any other. -/
+def GoodOp (op : Term) : Prop :=
+  (∃ k, op = .tuple #[.atom "read", k]) ∨ (∃ k v, op = .tuple #[.atom "write", k, v]) ∨
+    ∃ k f t, op = .tuple #[.atom "cas", k, f, t]
+
+/-- A command whose operation `Vsr.LawKv` executes. -/
+def CmdGood (cmd : Term) : Prop := ∃ client request op, cmd = .tuple #[client, request, op] ∧ GoodOp op
+
+/-- A state of `Vsr.LawKv`: a map whose data is a map. -/
+def KvState (I : Term) : Prop := ∃ E D, I = .map E ∧ Bound "data" (.map E) (.map D)
+
+theorem kv0_state : KvState kv0 := ⟨_, [], rfl, rfl⟩
+
+/-- `Vsr.LawKv` executes an operation it knows, from any of its states. -/
+theorem handle_commit_good {op I : Term} (good : GoodOp op) (state : KvState I) :
+    ∃ I' x, Elixir.Vsr.LawKv.«handle_commit/2» op I = .ok (.tuple #[I', x]) ∧ KvState I' := by
+  obtain ⟨E, D, rfl, data⟩ := state
+  unfold Elixir.Vsr.LawKv.«handle_commit/2» Elixir.Vsr.LawKv.«apply_operation/2»
+  simp only [show Term.getMapKeys [.atom "data"] (.map E) = [.map D] from data, Except.pure_eq_ok,
+    Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound data]
+  rcases good with ⟨k, rfl⟩ | ⟨k, v, rfl⟩ | ⟨k, f, t, rfl⟩
+  · simp only [Except.ok_bind]
+    split <;> simp only [Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound data]
+      <;> exact ⟨_, _, rfl, _, D, rfl, Bound.put_same⟩
+  · simp only [Erlang.maps.«put/3», Except.ok_bind, update_bound data]
+    exact ⟨_, _, rfl, _, _, rfl, Bound.put_same⟩
+  · simp only [Except.ok_bind]
+    split <;> simp only [Except.ok_bind, Erlang.erlang.«==/2»] <;> split <;>
+      simp only [Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, Erlang.maps.«put/3»,
+        update_bound data, Term.false, Except.pure_eq_ok] <;>
+      first
+        | exact ⟨_, _, rfl, _, _, rfl, Bound.put_same⟩
+        | (rename_i no yes; split at no <;> simp_all [Term.true, Term.false])
+
+/-- A run from a state of `Vsr.LawKv` of commands it executes ends in one. -/
+theorem Exec.state : ∀ {I I' : Term} {C : List Term}, Exec I C I' → (∀ cmd ∈ C, CmdGood cmd) → KvState I →
+    KvState I'
+  | _, _, [], .nil _, _, st => st
+  | _, _, _ :: _, .cons (I' := I₁) (op := op) step rest, good, st => by
+    obtain ⟨client, q, op', same, good'⟩ := good _ List.mem_cons_self
+    simp only [Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, and_true] at same
+    obtain ⟨-, -, rfl⟩ := same
+    obtain ⟨I₂, x₂, h₂, st₂⟩ := handle_commit_good good' st
+    rw [step] at h₂
+    simp only [Except.ok.injEq, Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, and_true] at h₂
+    obtain ⟨rfl, -⟩ := h₂
+    exact Exec.state rest (fun cmd h => good cmd (List.mem_cons_of_mem _ h)) st₂
+
+/-- The entries of a log whose commands `Vsr.LawKv` executes carry operations it executes. -/
+theorem LogAbs.good : ∀ {m : Nat} {A a : List Term}, LogAbs m A a → (∀ cmd ∈ a, CmdGood cmd) →
+    ∀ e ∈ A, ∀ op, Bound "operation" e op → GoodOp op
+  | _, [], _, _, _, _, h, _, _ => by simp at h
+  | _, _ :: _, cmd :: _, ⟨entry, rest⟩, good, e, h, op, hop => by
+    rcases List.mem_cons.mp h with rfl | h
+    · obtain ⟨client, q, op', -, -, -, hop', rfl⟩ := entry
+      obtain rfl := bound_unique hop hop'
+      obtain ⟨client', q', op'', same, good'⟩ := good _ List.mem_cons_self
+      simp only [Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, and_true] at same
+      obtain ⟨-, -, rfl⟩ := same
+      exact good'
+    · exact LogAbs.good rest (fun x hx => good x (List.mem_cons_of_mem _ hx)) e h op hop
+  | _, _ :: _, [], h, _, _, _, _, _ => h.elim
+
 open Elixir.Vsr.Replica in
+/-- Executing an entry runs its operation, and raises nothing if `Vsr.LawKv`
+executes it from a state of its own. -/
 theorem execute_ran (depth : Nat) {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C)
     {e op : Term} (hop : Bound "operation" e op) (I : Term) :
-    Returns (fun t => ∃ I' x, t = .tuple #[.tuple #[e, x], I'] ∧
+    Ret (GoodOp op ∧ KvState I) (fun t => ∃ I' x, t = .tuple #[.tuple #[e, x], I'] ∧
         Elixir.Vsr.LawKv.«handle_commit/2» op I = .ok (.tuple #[I', x]))
       («execute/3» (disp (depth + 1)) v e I) := by
   unfold «execute/3»
@@ -146,34 +212,50 @@ theorem execute_ran (depth : Nat) {v : Term} {L : List Term} {O : Int} {C : Term
   cases h : Elixir.Vsr.LawKv.«handle_commit/2» op I with
   | error ex =>
     rw [h] at total
-    simpa using total
+    simp only [Except.error_bind, Ret_error]
+    refine ⟨by simpa using total, fun ⟨good, st⟩ => ?_⟩
+    obtain ⟨_, _, h', -⟩ := handle_commit_good good st
+    rw [h] at h'
+    cases h'
   | ok t =>
     simp only [Except.ok_bind]
     split
-    · simp only [Returns_ok]; exact ⟨_, _, rfl, rfl⟩
-    · simp
+    · simp only [Ret_ok]; exact ⟨_, _, rfl, rfl⟩
+    · rename_i nm
+      refine Ret.of_returns (by simp) fun ⟨good, st⟩ => ?_
+      obtain ⟨I', x, h', -⟩ := handle_commit_good good st
+      rw [h] at h'
+      cases h'
+      exact absurd rfl (nm I' x)
 
-theorem mapfoldl_ran (d : Dispatcher) (f : Term)
-    (each : ∀ e op I, Bound "operation" e op → Returns (fun t => ∃ I' x, t = .tuple #[.tuple #[e, x], I'] ∧
-      Elixir.Vsr.LawKv.«handle_commit/2» op I = .ok (.tuple #[I', x])) (d.pure f #[e, I])) :
+theorem mapfoldl_ran (d : Dispatcher) (f : Term) (fn : Erlang.erlang.«is_function/2» f (.integer 2) = .ok Term.true)
+    (each : ∀ e op I, Bound "operation" e op → Ret (GoodOp op ∧ KvState I)
+      (fun t => ∃ I' x, t = .tuple #[.tuple #[e, x], I'] ∧
+        Elixir.Vsr.LawKv.«handle_commit/2» op I = .ok (.tuple #[I', x])) (d.pure f #[e, I])) :
     ∀ (l : List Term), (∀ e ∈ l, ∃ op, Bound "operation" e op) → ∀ I : Term,
-      Returns (fun t => ∃ ys I', t = .tuple #[Term.list ys, I'] ∧ Ran I l ys I')
+      Ret ((∀ e ∈ l, ∀ op, Bound "operation" e op → GoodOp op) ∧ KvState I)
+        (fun t => ∃ ys I', t = .tuple #[Term.list ys, I'] ∧ Ran I l ys I')
         (Elixir.Enum.«-map_reduce/3-lists^mapfoldl/2-/3» d (Term.list l) I f)
   | [], _, I => by
     unfold Elixir.Enum.«-map_reduce/3-lists^mapfoldl/2-/3»
-    simp only [Term.list, Erlang.erlang.«is_function/2»]
-    split <;> simp_all [Erlang.erlang.«error/2»] <;> split <;> simp_all
-    all_goals exact ⟨[], I, ⟨rfl, rfl⟩, .nil _⟩
+    simp only [Term.list, fn, Except.guard_ok, Term.true, Ret_pure]
+    exact ⟨[], I, rfl, .nil _⟩
   | x :: rest, ops, I => by
     unfold Elixir.Enum.«-map_reduce/3-lists^mapfoldl/2-/3»
     obtain ⟨op, hop⟩ := ops x List.mem_cons_self
-    refine Returns.bind (each x op I hop) fun r ⟨I', res, hr, step⟩ => ?_
+    refine Ret.bind ((each x op I hop).weaken fun ⟨good, st⟩ => ⟨good x List.mem_cons_self op hop, st⟩)
+      fun r ⟨I', res, hr, step⟩ => ?_
     subst hr
     simp only []
-    refine Returns.bind (mapfoldl_ran d f each rest (fun y hy => ops y (List.mem_cons_of_mem _ hy)) I')
-      fun r' ⟨ys, I'', hr', ran⟩ => ?_
+    refine Ret.bind ((mapfoldl_ran d f fn each rest (fun y hy => ops y (List.mem_cons_of_mem _ hy)) I').weaken
+      fun ⟨good, st⟩ => ⟨fun e he => good e (List.mem_cons_of_mem _ he), ?_⟩) fun r' ⟨ys, I'', hr', ran⟩ => ?_
+    · obtain ⟨I₂, x₂, h₂, st₂⟩ := handle_commit_good (good x List.mem_cons_self op hop) st
+      rw [step] at h₂
+      simp only [Except.ok.injEq, Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, and_true] at h₂
+      obtain ⟨rfl, -⟩ := h₂
+      exact st₂
     subst hr'
-    simp only [Returns_pure]
+    simp only [Ret_pure]
     exact ⟨_ :: ys, I'', rfl, .cons hop step ran⟩
 
 /-- Running the operations of numbered log entries after the committed
@@ -287,11 +369,11 @@ def LB (v₀ : Term) (L : List Term) (O : Int) (C : Term) (R : Term → Term →
 
 theorem emit_lb {v₀ v : Term} {L : List Term} {O : Int} {C : Term} {R : Term → Term → Prop} {ks : List String}
     (holds : LB v₀ L O C R ks v) {x : Term} (emits : Emits R x) :
-    Returns (LB v₀ L O C R ks) (Elixir.Vsr.Replica.«emit/2» v x) := by
+    Yields (LB v₀ L O C R ks) (Elixir.Vsr.Replica.«emit/2» v x) := by
   obtain ⟨base, q⟩ := holds
   obtain ⟨E, rfl⟩ := base.map
   obtain ⟨Ef, effects⟩ := base.effects
-  rw [emit_eq effects, Returns_ok]
+  rw [emit_eq effects, Yields_ok]
   refine ⟨base.put_effects _, q.trans ⟨fun k hk y h => h.put fun eq => hk (eq ▸ List.mem_cons_self),
     fun L' h => ⟨[x], ?_, by simpa using emits⟩⟩⟩
   rw [← list_inj (bound_unique effects h)]
@@ -319,10 +401,42 @@ theorem emit_replies_lb (depth : Nat) {v₀ v : Term} {L : List Term} {O : Int} 
   unfold «emit_reply/4»
   obtain ⟨_, rfl⟩ := holds.1.map
   read
-  refine emit_lb holds ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun client' m h _ => ?_⟩
+  refine Yields.returns <| emit_lb holds ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun client' m h _ => ?_⟩
   simp only [Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, true_and, and_true] at h
   obtain ⟨rfl, rfl⟩ := h
   exact ok _
+
+open Elixir.Vsr.Replica in
+theorem emit_replies_yields (depth : Nat) {v₀ v : Term} {L : List Term} {O : Int} {C : Term}
+    {R : Term → Term → Prop} {ks : List String} (holds : LB v₀ L O C R ks v) (executed : List Term)
+    {w : Term} (view : Bound "view_number" v₀ w) (kept : "view_number" ∉ "effects" :: ks)
+    (each : ∀ y ∈ executed, ∃ e x client q, y = .tuple #[e, x] ∧ Bound "client_id" e client ∧
+      Bound "request_number" e q ∧ ∀ w, R client (replyMap w q x)) :
+    Yields (LB v₀ L O C R ks) («emit_replies/2» (disp depth) v (Term.list executed)) := by
+  unfold «emit_replies/2»
+  simp only [Except.pure_eq_ok, Except.ok_bind]
+  refine (ret_reduce_list_mem (G := True) _ (fun _ a => LB v₀ L O C R ks a) _ rfl executed
+    (fun done y a hy holds => ?_) v holds).yields trivial
+  obtain ⟨e, x, client, q, rfl, hc, hq, ok⟩ := each y hy
+  simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-emit_replies/2-fun-0-/2».pure]
+  unfold «-emit_replies/2-fun-0-/2»
+  simp only [show Term.getMapKeys [.atom "client_id"] e = [client] from hc,
+    show Term.getMapKeys [.atom "request_number"] e = [q] from hq, Except.pure_eq_ok, Except.ok_bind]
+  unfold «emit_reply/4»
+  have hw : Bound "view_number" a w := holds.2.1 _ kept _ view
+  obtain ⟨_, rfl⟩ := holds.1.map
+  simp only [show Term.getMapKeys [.atom "view_number"] (.map _) = [w] from hw, Except.pure_eq_ok, Except.ok_bind]
+  refine Yields.ret <| emit_lb holds ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun client' m h _ => ?_⟩
+  simp only [Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, true_and, and_true] at h
+  obtain ⟨rfl, rfl⟩ := h
+  exact ok _
+
+/-- What executing committed operations needs to raise nothing: the state
+machine executes the commands of the log, the primary can be told, the view
+is bound for REPLYs, and whether to reply is a boolean. -/
+def StrictCommit (d : Dispatcher) (v : Term) (cmds : List Term) (reply : Term) : Prop :=
+  (∀ cmd ∈ cmds, CmdGood cmd) ∧ (∃ x, Elixir.Vsr.Replica.«primary?/1» d v = .ok x) ∧
+    (∃ w, Bound "view_number" v w) ∧ (reply = Term.true ∨ reply = Term.false)
 
 open Elixir.Vsr.Replica in
 /-- Executing the committed operations up to `n`, from the commit-number `C`
@@ -333,8 +447,8 @@ answer. Nothing else changes. -/
 theorem apply_committed_exec (depth : Nat) {v : Term} {L cmds : List Term} {O : Int} {C : Nat}
     {T : List (Term × Term)} (base : Base v L O (.integer C)) (logAbs : LogAbs 1 L cmds)
     (bound : Bound "client_table" v (.map T)) (ok : TableOk T L) (exec : ExecOk v (cmds.take C)) (n : Nat)
-    (within : n ≤ L.length) (reply : Term) :
-    Returns (fun v' => Base v' L O (.integer (max C n)) ∧
+    (within : n ≤ L.length) (reply : Term) {G : Prop} (strict : G → StrictCommit (disp (depth + 2)) v cmds reply) :
+    Ret G (fun v' => Base v' L O (.integer (max C n)) ∧
         Loud (fun client m => Answers client m (cmds.take (max C n))) committedKeys v v' ∧
         (∃ T', Bound "client_table" v' (.map T') ∧ TableOk T' L) ∧ ExecOk v' (cmds.take (max C n)))
       («apply_committed_operations/3» (disp (depth + 2)) v (.integer n) reply) := by
@@ -349,7 +463,7 @@ theorem apply_committed_exec (depth : Nat) {v : Term} {L cmds : List Term} {O : 
   simp only [Erlang.erlang.«map_get/2», commit, Erlang.erlang.«=</2_integers», Except.ok_bind,
     Except.tryWith_ok, Except.pure_eq_ok]
   by_cases small : (n : Int) ≤ C
-  · simp only [small, ↓reduceIte, Except.guard_ok, Term.true, Returns_ok]
+  · simp only [small, ↓reduceIte, Except.guard_ok, Term.true, Ret_ok]
     simp only [show max (C : Int) (n : Int) = C by omega, show max C n = C by omega]
     exact ⟨base, (Quiet.refl _ _).loud _, ⟨T₀, bound, ok⟩, ⟨T₀, I, tb₀, inner₀, exec₀, answers₀⟩⟩
   simp only [small, ↓reduceIte, Except.guard_ok, Term.false]
@@ -379,11 +493,14 @@ theorem apply_committed_exec (depth : Nat) {v : Term} {L cmds : List Term} {O : 
   simp only [Erlang.erlang.«+/2_integers», Except.ok_bind, range,
     show Term.getMapKeys [.atom "inner"] (.map entries) = [I] from inner₀]
   -- The state machine runs the slice's operations.
-  refine Returns.bind (Q := fun t => ∃ ys I', t = .tuple #[Term.list ys, I'] ∧
+  refine Ret.bind (Q := fun t => ∃ ys I', t = .tuple #[Term.list ys, I'] ∧
       Ran I ((L.drop C).take (n - C)) ys I') ?_ fun r ⟨ys, I', hr, ran⟩ => ?_
   · unfold Elixir.Enum.«map_reduce/3»
     simp only [Erlang.erlang.«is_list/1_list», Except.guard_ok, Term.true]
-    refine mapfoldl_ran _ _ (fun e op J hop => ?_) _ sliceAbs.ops I
+    refine (mapfoldl_ran _ _ rfl (fun e op J hop => ?_) _ sliceAbs.ops I).weaken fun g => ⟨?_, ?_⟩
+    rotate_left
+    · exact sliceAbs.good fun x hx => (strict g).1 x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+    · exact exec₀.state (fun x hx => (strict g).1 x (List.mem_of_mem_take hx)) kv0_state
     simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-apply_committed_operations/3-fun-0-/2».pure]
     unfold «-apply_committed_operations/3-fun-0-/3»
     exact execute_ran depth base hop J
@@ -395,26 +512,23 @@ theorem apply_committed_exec (depth : Nat) {v : Term} {L cmds : List Term} {O : 
   simp only [show Term.getMapKeys [.atom "client_table"] (.map entries) = [.map T₀] from bound,
     Except.pure_eq_ok, Except.ok_bind]
   -- The client table records each result.
-  refine Returns.bind (reduce_list_mem _ (fun _ a => ∃ T', a = .map T' ∧ TableOk T' L ∧ ∀ kv ∈ T', kv ∈ T₀ ∨
+  refine Ret.bind (ret_reduce_list_mem _ (fun _ a => ∃ T', a = .map T' ∧ TableOk T' L ∧ ∀ kv ∈ T', kv ∈ T₀ ∨
       ∃ client q x, kv.2 = .tuple #[q, .tuple #[.atom "executed", x]] ∧ Same client kv.1 ∧
-        Answer client q x (cmds.take n)) _ ys (fun done y a hy ⟨A, ha, okA, memA⟩ => ?_) _
+        Answer client q x (cmds.take n)) _ rfl ys (fun done y a hy ⟨A, ha, okA, memA⟩ => ?_) _
       ⟨T₀, rfl, ok, fun kv h => .inl h⟩) fun t ⟨T', ht, ok', memT'⟩ => ?_
   · subst ha
     obtain ⟨e, x, client, q, rfl, he, hc, hq, answer⟩ := answersN y hy
     simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-apply_committed_operations/3-fun-1-/2».pure]
     unfold «-apply_committed_operations/3-fun-1-/2»
     have heL : e ∈ L := List.mem_of_mem_drop (List.mem_of_mem_take he)
-    refine (record_result_ok okA heL x hc hq).mono fun t ⟨T'', ht, ok'', mem''⟩ => ⟨T'', ht, ok'', fun kv hkv => ?_⟩
+    refine Yields.ret <| (record_result_ok okA heL x hc hq).mono fun t ⟨T'', ht, ok'', mem''⟩ => ⟨T'', ht, ok'', fun kv hkv => ?_⟩
     rcases mem'' kv hkv with h | ⟨h2, same⟩
     · exact memA kv h
     · exact .inr ⟨client, q, x, h2, same, answer⟩
   subst ht
   simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound base.commit, Except.ok_bind]
-  rcases update_cases (.atom "inner") I' (Term.mapPut (.atom "commit_number") (.integer n) entries) with
-    updated | ⟨e, raised, ne⟩
-  case inr =>
-    simp only [raised, Except.error_bind, Except.ok_bind, Returns_error]
-    exact ne
+  have updated := update_bound (y := I') (inner₀.put (k := "inner") (s := "commit_number") (y := .integer n)
+    (by decide))
   have table' : Bound "client_table"
       (.map (Term.mapPut (.atom "inner") I' (Term.mapPut (.atom "commit_number") (.integer n) entries)))
       (.map T₀) := (bound.put (by decide)).put (by decide)
@@ -441,26 +555,35 @@ theorem apply_committed_exec (depth : Nat) {v : Term} {L cmds : List Term} {O : 
       obtain ⟨rfl, rfl⟩ := h2
       exact answer.congr (Term.compareExact_eq_symm same)
   -- A primary replies to each client.
-  refine Returns.bind (Q := fun _ => True) (andAlso_total _ (by simp) (primary?_total _ base)) fun _ _ => ?_
+  refine Ret.bind (Q := fun _ => True) (Ret.of_returns (andAlso_total _ (by simp) (primary?_total _ base))
+    fun g => ?_) fun _ _ => ?_
+  · obtain ⟨-, ⟨x, hx⟩, -, hb⟩ := strict g
+    intro e he
+    rcases hb with rfl | rfl <;> simp [hx, Except.andAlso, Term.true, Term.false] at he
   try simp only [Except.guard_ok]
-  split
-  · simpa using finish _ holds₁
-  · refine (emit_replies_lb _ holds₁ ys fun y hy => ?_).mono finish
+  have each : ∀ y ∈ ys, ∃ e x client q, y = .tuple #[e, x] ∧ Bound "client_id" e client ∧
+      Bound "request_number" e q ∧ ∀ w, R client (replyMap w q x) := fun y hy => by
     obtain ⟨e, x, client, q, rfl, -, hc, hq, answer⟩ := answersN y hy
     exact ⟨e, x, client, q, rfl, hc, hq, fun w => ⟨q, x, by simp [replyMap, Bound, Term.getMapKeys_map,
       Term.mapLookup], by simp [replyMap, Bound, Term.getMapKeys_map, Term.mapLookup], answer⟩⟩
+  split
+  · simpa using finish _ holds₁
+  · refine ⟨(emit_replies_lb _ holds₁ ys each).mono finish, fun g => ?_⟩
+    obtain ⟨-, -, ⟨w, view⟩, -⟩ := strict g
+    exact (emit_replies_yields _ holds₁ ys (((view.put (by decide)).put (by decide)).put (by decide))
+      (by decide) each).mono finish
 
 open Elixir.Vsr.Replica in
 theorem apply_committed2_exec (depth : Nat) {v : Term} {L cmds : List Term} {O : Int} {C : Nat}
     {T : List (Term × Term)} (base : Base v L O (.integer C)) (logAbs : LogAbs 1 L cmds)
     (bound : Bound "client_table" v (.map T)) (ok : TableOk T L) (exec : ExecOk v (cmds.take C)) (n : Nat)
-    (within : n ≤ L.length) :
-    Returns (fun v' => Base v' L O (.integer (max C n)) ∧
+    (within : n ≤ L.length) {G : Prop} (strict : G → StrictCommit (disp (depth + 2)) v cmds Term.true) :
+    Ret G (fun v' => Base v' L O (.integer (max C n)) ∧
         Loud (fun client m => Answers client m (cmds.take (max C n))) committedKeys v v' ∧
         (∃ T', Bound "client_table" v' (.map T') ∧ TableOk T' L) ∧ ExecOk v' (cmds.take (max C n)))
       («apply_committed_operations/2» (disp (depth + 2)) v (.integer n)) := by
   unfold «apply_committed_operations/2»
-  exact apply_committed_exec depth base logAbs bound ok exec n within _
+  exact apply_committed_exec depth base logAbs bound ok exec n within _ strict
 
 /-- The state machine kept, and the client table rewritten without recording
 results, keep it agreeing with the same committed commands. -/

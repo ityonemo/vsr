@@ -1,7 +1,8 @@
 module
 
-public import Counters.Restore
+public import Refine.Yields
 public import Vrr.Model
+public import Refine.Commands
 
 @[expose] public section
 
@@ -107,7 +108,7 @@ structure Abs (r : Term) (ps : Vrr.ProcState Term) : Prop where
   table agree with the committed commands. -/
   exec : ExecOk r (Vrr.committed ps)
 
-variable {c : Vrr.Config}
+variable {c : Vrr.Config} {A : Term → Prop}
 
 /-- The message term `m`, sent to `to`, is the model message `M`. -/
 def MsgAbs (ids : Vrr.Replica c → Term) (to m : Term) (M : Vrr.Msg Term) : Prop :=
@@ -167,38 +168,46 @@ def Sent (ids : Vrr.Replica c → Term) (effs : Term) (msgs : List (Vrr.Msg Term
       Bound "__struct__" m (.atom "Elixir.Vsr.Message.Reply") → (∃ q x, Bound "request_number" m q ∧
         Bound "result" m x ∧ Answer client q x C)
 
-/-- Some number of model steps of replica `p`. -/
-inductive Steps (p : Vrr.Replica c) : Vrr.Sys c Term → Vrr.Sys c Term → Prop where
-  | refl {s} : Steps p s s
-  | step {s s' s''} : Vrr.Step p s s' → Steps p s' s'' → Steps p s s''
+/-- Some number of model steps of replica `p`, bringing in only commands `A`
+allows: only a client's request brings in a command. -/
+inductive Steps (A : Term → Prop) (p : Vrr.Replica c) : Vrr.Sys c Term → Vrr.Sys c Term → Prop where
+  | refl {s} : Steps A p s s
+  | step {s s' s''} : Vrr.Step p s s' → Vrr.CmdsFrom A s s' → Steps A p s' s'' → Steps A p s s''
+
+/-- One model step that sends no PREPARE: it is not a client's request. -/
+theorem Steps.one {A : Term → Prop} {p : Vrr.Replica c} {s s₁ : Vrr.Sys c Term} (step : Vrr.Step p s s₁)
+    (notPrepare : ∀ v cmd n k, s₁.msgs ≠ s.msgs ++ [.prepare v cmd n k]) : Steps A p s s₁ :=
+  .step step (Vrr.CmdsKept.of_msgs step notPrepare).from .refl
 
 /-- The code names replica `q` by `ids q`, its node ids tell replicas apart
-as `==` does, and from its node id and the set of the others it computes the
-primary of every view as the model does. -/
+as `==` does, its set of the others lists every other replica, and from its
+node id and that set it computes the primary of every view as the model does. -/
 structure Named (d : Dispatcher) (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (r : Term) : Prop where
   self : Bound "node_id" r (ids p)
   distinct : ∀ q q', Erlang.erlang.«==/2» (ids q) (ids q') = .ok (boolTerm (decide (q = q')))
   exact : ∀ q q', Erlang.erlang.«=:=/2» (ids q) (ids q') = .ok (boolTerm (decide (q = q')))
   size : Bound "cluster_size" r (.integer c.n)
-  others : ∃ R, Bound "replicas" r R ∧ ∀ v : Nat,
+  others : ∃ R, Bound "replicas" r R ∧ (∀ v : Nat,
     (do
       let l ← Elixir.MapSet.«to_list/1» d R
       Elixir.Vsr.Configuration.«primary/2» d (.cons (ids p) l) (.integer v)) =
-      .ok (ids (Vrr.primary c v))
+      .ok (ids (Vrr.primary c v))) ∧
+    ∃ l, Elixir.MapSet.«to_list/1» d R = .ok (Term.list l) ∧ ∀ q, q ≠ p → ids q ∈ l
 
 theorem Named.put {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {E : List (Term × Term)} {k : String} (y : Term) (named : Named d ids p (.map E))
     (node : k ≠ "node_id" := by decide) (replicas : k ≠ "replicas" := by decide)
     (size : k ≠ "cluster_size" := by decide) :
     Named d ids p (.map (Term.mapPut (.atom k) y E)) := by
-  obtain ⟨R, bound, primary⟩ := named.others
-  exact ⟨named.self.put node, named.distinct, named.exact, named.size.put size, R, bound.put replicas, primary⟩
+  obtain ⟨R, bound, primary, members⟩ := named.others
+  exact ⟨named.self.put node, named.distinct, named.exact, named.size.put size, R, bound.put replicas, primary,
+    members⟩
 
 open Elixir.Vsr.Replica in
 theorem Named.primary_for_view {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
     (named : Named d ids p r) (v : Nat) :
     «primary_for_view/2» d (.integer v) r = .ok (ids (Vrr.primary c v)) := by
-  obtain ⟨R, bound, primary⟩ := named.others
+  obtain ⟨R, bound, primary, -⟩ := named.others
   unfold «primary_for_view/2»
   simp only [named.self, bound, Except.pure_eq_ok, Except.ok_bind]
   exact primary v
@@ -336,19 +345,19 @@ theorem Fixed.keep {r₀ v v' : Term} {ks : List String} (fixed : Fixed r₀ v) 
 does. -/
 theorem Named.of_fixed {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r r' : Term}
     (named : Named d ids p r) (fixed : FixedKeys r r') : Named d ids p r' := by
-  obtain ⟨R, bound, primary⟩ := named.others
+  obtain ⟨R, bound, primary, members⟩ := named.others
   exact ⟨fixed _ (by simp [fixedKeys]) _ named.self, named.distinct, named.exact,
-    fixed _ (by simp [fixedKeys]) _ named.size, R, fixed _ (by simp [fixedKeys]) _ bound, primary⟩
+    fixed _ (by simp [fixedKeys]) _ named.size, R, fixed _ (by simp [fixedKeys]) _ bound, primary, members⟩
 
 /-- The step of `r` on the event `e`, returning `r'` and the effects `effs`,
 refines the model: from any system with `p` in a state of `r` and the
 messages `known` in its network, model steps of `p` reach a state of `r'`
 and send every modelled message of `effs`. -/
-def Refines (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (known : List (Vrr.Msg Term))
+def Refines (A : Term → Prop) (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (known : List (Vrr.Msg Term))
     (r r' effs : Term) : Prop :=
   ∀ s : Vrr.Sys c Term, Abs r (s.procs p) → Mem ids p r s → (∀ M ∈ known, M ∈ s.msgs) →
-    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧ Bound "effects" r' .nil ∧
-      DiskStep r r' effs
+    ∃ s', Steps A p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧ Bound "effects" r' .nil ∧
+      Bound "log_write" r' (.atom "nil") ∧ DiskStep r r' effs
 
 def memKeys : List String := ["start_view_changes", "prepare_oks", "do_view_changes"]
 

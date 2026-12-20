@@ -11,31 +11,31 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config} {r₀ : Term}
+variable {c : Vrr.Config} {A : Term → Prop} {r₀ : Term}
 
 theorem Named.keep {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {v v' : Term}
     {ks : List String} (named : Named d ids p v) (keeps : Keeps ks v v')
     (node : "node_id" ∉ ks := by decide) (replicas : "replicas" ∉ ks := by decide)
     (size : "cluster_size" ∉ ks := by decide) : Named d ids p v' := by
-  obtain ⟨self, distinct, exact, size', R, bound, primary⟩ := named
-  exact ⟨keeps _ node _ self, distinct, exact, keeps _ size _ size', R, keeps _ replicas _ bound, primary⟩
+  obtain ⟨self, distinct, exact, size', R, bound, primary, members⟩ := named
+  exact ⟨keeps _ node _ self, distinct, exact, keeps _ size _ size', R, keeps _ replicas _ bound, primary, members⟩
 
 open Elixir.Vsr.Replica in
 theorem reset_timer_post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s s' : Vrr.Sys c Term} {v : Term} (post : PostAt ids p r₀ s s' v) (named : Named d ids p v) :
-    Returns (PostAt ids p r₀ s s') («reset_primary_inactivity_timer/1» d v) := by
+    {s s' : Vrr.Sys c Term} {v : Term} (post : PostAt A ids p r₀ s s' v) (named : Named d ids p v) :
+    Yields (PostAt A ids p r₀ s s') («reset_primary_inactivity_timer/1» d v) := by
   obtain ⟨steps, abs, mem, fixed, L, effects, ok⟩ := post
   obtain ⟨E, rfl⟩ := abs.map
-  rw [reset_timer_eq named abs effects, Returns_ok]
+  rw [reset_timer_eq named abs effects, Yields_ok]
   exact ⟨steps, abs.put _, mem.put _, fixed.put _, _, Bound.put_same, ok.other (timerEffect_notSend _ _)⟩
 
 open Elixir.Vsr.Replica in
 /-- PREPARE-OK `v, n, p` to the primary, which a primary does not send itself. -/
 theorem send_prepare_ok_post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s s' : Vrr.Sys c Term} {v : Term} {n : Nat} (post : PostAt ids p r₀ s s' v) (named : Named d ids p v)
+    {s s' : Vrr.Sys c Term} {v : Term} {n : Nat} (post : PostAt A ids p r₀ s s' v) (named : Named d ids p v)
     (op : Bound "op_number" v (.integer n))
     (mem : p ≠ Vrr.primary c (s'.procs p).viewNum → .prepareOk (s'.procs p).viewNum n p.val ∈ s'.msgs) :
-    Returns (PostAt ids p r₀ s s') («send_prepare_ok/1» d v) := by
+    Yields (PostAt A ids p r₀ s s') («send_prepare_ok/1» d v) := by
   have abs := post.2.1
   obtain ⟨E, rfl⟩ := abs.map
   unfold «send_prepare_ok/1»
@@ -91,25 +91,37 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     (hlnv : ps₁.lastNormalView = (s.procs p).viewNum) (hd : ps₁.dvcSent = (s.procs p).dvcSent)
     (hc : ps₁.commitNum = max (s.procs p).commitNum k)
     (kept : pcmds.take (s.procs p).commitNum = (s.procs p).log.take (s.procs p).commitNum)
-    (step : Vrr.Step p s ⟨Vrr.update s.procs p ps₁, s.msgs ++ [.prepareOk (s.procs p).viewNum n p.val]⟩) :
-    Returns (Post ids p (.map E) s) («install_new_state/3» (disp (depth + 2)) (.map E) ns (Term.list P)) := by
+    (step : Vrr.Step p s ⟨Vrr.update s.procs p ps₁, s.msgs ++ [.prepareOk (s.procs p).viewNum n p.val]⟩)
+    {G : Prop} (strict : G → (∀ x ∈ pcmds ++ cmds, CmdGood x) ∧ Begun (.map E)) :
+    Ret G (Post A ids p (.map E) s) («install_new_state/3» (disp (depth + 2)) (.map E) ns (Term.list P)) := by
   unfold «install_new_state/3»
   simp only [opn, abs.view, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok,
     Term.true]
   let ps := s.procs p
   let v₁ := Term.map (installMap E (.integer n) (.integer ps.viewNum))
-  refine Returns.bind (Q := fun x => x = v₁) ?_ fun _ same => ?_
-  · iterate 2 refine update_then ?_
-    exact update_returns rfl
+  have hop := base.op
+  have hst := abs.status
+  have hlnv₀ := abs.lnv
+  refine Ret.bind (Q := fun x => x = v₁) (Yields.ret ?_) fun _ same => ?_
+  · iterate 2 (refine yields_update_then ?_ ?_; · refine Exists.intro ?_ ?_; rotate_left; puts)
+    refine yields_update ?_ rfl
+    refine Exists.intro ?_ ?_; rotate_left; puts
   subst same
   simp only [logged, append_lists, Except.ok_bind, Except.pure_eq_ok]
   let v₂ := Term.map (Term.mapPut (.atom "log_write") (.tuple #[.atom "replace", Term.list (P ++ Ll)])
     (Term.mapPut (.atom "log") (Term.list (P ++ Ll)) (installMap E (.integer n) (.integer ps.viewNum))))
-  refine Returns.bind (Q := fun x => x = v₂) ?_ fun _ same => ?_
+  refine Ret.bind (Q := fun x => x = v₂) (Ret.intro ?_ fun g => ?_) fun _ same => ?_
   · unfold «replace_log/2»
     simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
     refine update_then ?_
     exact update_returns rfl
+  · have hw := (strict g).2.2
+    have hlog := base.log
+    unfold «replace_log/2»
+    simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+    refine yields_update_then ?_ (yields_update ?_ rfl)
+    · refine Exists.intro ?_ ?_; rotate_left; puts
+    · refine Exists.intro ?_ ?_; rotate_left; puts
   subst same
   have base₁ : Base v₁ L n (.integer ps.commitNum) := by
     simp only [v₁, installMap]
@@ -135,47 +147,6 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     simp only [v₂, installMap]
     iterate 5 refine ExecOk.put ?_
     exact abs.exec
-  refine Returns.bind (Returns.and (rebuild_keeps (depth + 2) base₂ (by omega))
-    (rebuild_table (depth + 2) base₂ tb₂ okT.shape keyed)) fun v₃ ⟨⟨base₃, keeps₃⟩, T₃, tb₃, ok₃, from₃⟩ => ?_
-  have exec₃ : ExecOk v₃ ((pcmds ++ cmds).take ps.commitNum) :=
-    exec₂.transfer (fun I h => keeps₃ _ (by decide) _ h) tb₂ tb₃ from₃
-  have quiet₃ : Quiet installKeys v₁ v₃ :=
-    quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
-  obtain ⟨E₃, rfl⟩ := base₃.map
-  simp only [base₃.commit, committed, Except.pure_eq_ok, Except.ok_bind]
-  let R : Term → Term → Prop := fun client m => Answers client m (Vrr.committed ps₁)
-  have committed₁ : Vrr.committed ps₁ = (pcmds ++ cmds).take (max ps.commitNum k) := by
-    simp only [Vrr.committed, hl, hc]; rfl
-  refine Returns.bind (Q := fun v => Base v (P ++ Ll) n (.integer ↑(max ps.commitNum k)) ∧
-      Loud R committedKeys (.map E₃) v ∧
-      (∃ T', Bound "client_table" v (.map T') ∧ TableOk T' (P ++ Ll)) ∧ ExecOk v (Vrr.committed ps₁)) ?_
-    fun v₄ ⟨base₄, quiet₄, ⟨T₄, tb₄, ok₄⟩, exec₄⟩ => ?_
-  · unfold «apply_commit_number/2»
-    simp only [base₃.commit, base₃.op, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«=</2_integers»,
-      Erlang.erlang.«>/2_integers»]
-    by_cases small : (k : Int) ≤ ps.commitNum
-    · have : max ps.commitNum k = ps.commitNum := by omega
-      simp only [small, ↓reduceIte, Term.true, Returns_ok, this]
-      rw [committed₁, this]
-      exact ⟨base₃, (Quiet.refl _ _).loud _, ⟨T₃, tb₃, ok₃⟩, exec₃⟩
-    · have big : ¬ (n : Int) < k := by omega
-      have le : (k : Int) ≤ n := by omega
-      have : max ps.commitNum k = k := by omega
-      simp only [small, big, le, ↓reduceIte, Term.false, Term.true, this]
-      simp only [R]
-      rw [committed₁]
-      have hn : (P ++ Ll).length = n := by simp; omega
-      refine (apply_committed2_exec depth base₃ logAbs tb₃ ok₃ exec₃ k (by omega)).mono
-        fun v ⟨b, l, t, e⟩ => ?_
-      simp only [show max ps.commitNum k = k by omega, show max (ps.commitNum : Int) (k : Int) = k by omega]
-        at b l e ⊢
-      exact ⟨b, l, t, e⟩
-  have quiet : Loud R installKeys v₁ v₄ :=
-    (quiet₃.loud R).trans (quiet₄.mono fun key h => by
-      simp only [committedKeys, installKeys, List.mem_cons, List.not_mem_nil, or_false] at h ⊢
-      rcases h with h | h | h <;> simp [h])
-  have keep : ∀ k x, k ∉ "effects" :: installKeys → Bound k v₁ x → Bound k v₄ x :=
-    fun k x hk h => quiet.1 k hk x h
   have view₁ : Bound "view_number" v₁ (.integer ps.viewNum) := by
     simp only [v₁, installMap]; exact ((abs.view.put (by decide)).put (by decide)).put (by decide)
   have status₁ : Bound "status" v₁ (statusTerm .normal) := by
@@ -190,6 +161,55 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     exact named
   have dvc₁ : Bound "do_view_change_sent" v₁ (boolTerm ps.dvcSent) := by
     simp only [v₁, installMap]; exact ((abs.dvc.put (by decide)).put (by decide)).put (by decide)
+  refine Ret.bind (Yields.ret ((rebuild_table (depth + 2) base₂ tb₂ okT.shape keyed).and_returns
+    (rebuild_keeps (depth + 2) base₂ (by omega)))) fun v₃ ⟨⟨T₃, tb₃, ok₃, from₃⟩, base₃, keeps₃⟩ => ?_
+  have exec₃ : ExecOk v₃ ((pcmds ++ cmds).take ps.commitNum) :=
+    exec₂.transfer (fun I h => keeps₃ _ (by decide) _ h) tb₂ tb₃ from₃
+  have quiet₃ : Quiet installKeys v₁ v₃ :=
+    quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
+  obtain ⟨E₃, rfl⟩ := base₃.map
+  have kept₃ : ∀ key x, key ≠ "client_table" → key ≠ "log" → key ≠ "log_write" →
+      Bound key (Term.map (installMap E (.integer n) (.integer ps.viewNum))) x → Bound key (.map E₃) x :=
+    fun key x h1 h2 h3 h =>
+      keeps₃ _ (by simp [h1]) _ ((h.put (by simpa using h2.symm)).put (by simpa using h3.symm))
+  simp only [base₃.commit, committed, Except.pure_eq_ok, Except.ok_bind]
+  let R : Term → Term → Prop := fun client m => Answers client m (Vrr.committed ps₁)
+  have committed₁ : Vrr.committed ps₁ = (pcmds ++ cmds).take (max ps.commitNum k) := by
+    simp only [Vrr.committed, hl, hc]; rfl
+  refine Ret.bind (Q := fun v => Base v (P ++ Ll) n (.integer ↑(max ps.commitNum k)) ∧
+      Loud R committedKeys (.map E₃) v ∧
+      (∃ T', Bound "client_table" v (.map T') ∧ TableOk T' (P ++ Ll)) ∧ ExecOk v (Vrr.committed ps₁)) ?_
+    fun v₄ ⟨base₄, quiet₄, ⟨T₄, tb₄, ok₄⟩, exec₄⟩ => ?_
+  · unfold «apply_commit_number/2»
+    simp only [base₃.commit, base₃.op, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«=</2_integers»,
+      Erlang.erlang.«>/2_integers»]
+    by_cases small : (k : Int) ≤ ps.commitNum
+    · have : max ps.commitNum k = ps.commitNum := by omega
+      simp only [small, ↓reduceIte, Term.true, Ret_ok, this]
+      rw [committed₁, this]
+      exact ⟨base₃, (Quiet.refl _ _).loud _, ⟨T₃, tb₃, ok₃⟩, exec₃⟩
+    · have big : ¬ (n : Int) < k := by omega
+      have le : (k : Int) ≤ n := by omega
+      have : max ps.commitNum k = k := by omega
+      simp only [small, big, le, ↓reduceIte, Term.false, Term.true, this]
+      simp only [R]
+      rw [committed₁]
+      have hn : (P ++ Ll).length = n := by simp; omega
+      refine (apply_committed2_exec depth base₃ logAbs tb₃ ok₃ exec₃ k (by omega) (strict := fun g =>
+        StrictCommit.of (named₁.keep (ks := ["client_table", "log", "log_write"])
+          (fun key hk x h => kept₃ key x (by simp_all) (by simp_all) (by simp_all) h))
+          (kept₃ _ _ (by decide) (by decide) (by decide) view₁) (kept₃ _ _ (by decide) (by decide) (by decide) status₁)
+          (by decide) (strict g).1)).mono
+        fun v ⟨b, l, t, e⟩ => ?_
+      simp only [show max ps.commitNum k = k by omega, show max (ps.commitNum : Int) (k : Int) = k by omega]
+        at b l e ⊢
+      exact ⟨b, l, t, e⟩
+  have quiet : Loud R installKeys v₁ v₄ :=
+    (quiet₃.loud R).trans (quiet₄.mono fun key h => by
+      simp only [committedKeys, installKeys, List.mem_cons, List.not_mem_nil, or_false] at h ⊢
+      rcases h with h | h | h <;> simp [h])
+  have keep : ∀ k x, k ∉ "effects" :: installKeys → Bound k v₁ x → Bound k v₄ x :=
+    fun k x hk h => quiet.1 k hk x h
   have abs₄ : Abs v₄ ps₁ :=
     ⟨hv ▸ keep _ _ (by simp [installKeys]) view₁, hs ▸ keep _ _ (by simp [installKeys]) status₁, by simp [hs],
       ⟨P ++ Ll, base₄.log, hl ▸ logAbs⟩, hc ▸ base₄.commit,
@@ -210,8 +230,8 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     simp only [v₁, installMap]
     iterate 3 refine Fixed.put _ ?_
     exact Fixed.refl _
-  have post₄ : PostAt ids p (.map E) s s₁ v₄ :=
-    ⟨.step step .refl, by rw [same]; exact abs₄, mem₄, ((Fixed.replace (P ++ Ll) fixed₁.1).keep keeps₃).keep quiet₄.1, X,
+  have post₄ : PostAt A ids p (.map E) s s₁ v₄ :=
+    ⟨Steps.one step (by intro _ _ _ _ h; simp [s₁] at h), by rw [same]; exact abs₄, mem₄, ((Fixed.replace (P ++ Ll) fixed₁.1).keep keeps₃).keep quiet₄.1, X,
       effects₄, by rw [same]; simpa using (SendsOk.nil ids s₁.msgs _).loud quietX⟩
   obtain ⟨E₄, rfl⟩ := base₄.map
   rw [reset_timer_eq named₄ abs₄ effects₄, Except.ok_bind]
@@ -219,7 +239,7 @@ theorem install_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
   obtain ⟨steps, -, mem₅, fixed₅, L₅, effects₅, ok⟩ := post₅
   have hX : L₅ = X := list_inj (bound_unique effects₅ effects₄)
   subst hX
-  refine (send_prepare_ok_post (s' := s₁) ⟨steps, by rw [same]; exact abs₄.put _, mem₅.put _, fixed₅.put _, _, Bound.put_same,
+  refine Yields.ret <| (send_prepare_ok_post (s' := s₁) ⟨steps, by rw [same]; exact abs₄.put _, mem₅.put _, fixed₅.put _, _, Bound.put_same,
     ok.other (timerEffect_notSend _ _)⟩ (named₄.put _)
     (base₄.op.put (by decide)) fun _ => by rw [same, hv]; simp [s₁, ps]).mono fun _ h => h.post
 

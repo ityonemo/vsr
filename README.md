@@ -289,6 +289,32 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   - M1 and M2 (`cluster_monotone`): no step of a run, crashes and restarts
     included, lowers a replica's view or commit-number, and a replica's
     committed commands only grow.
+
+  The code is live in the same sense as the model's `Vrr/Liveness.lean`
+  (`cluster_progress`, `Refine/Phases.lean`). Take any run whose client
+  requests are for operations `Vsr.LawKv` executes, any `f + 1` replicas
+  `G`, and `f ≥ 1`. Then `G` can continue the run on its own: the other
+  replicas take no step, no message is lost and nothing restarts. These are
+  the code's own steps on its timers and on messages on the network.
+  - They reach a view whose primary is in `G`, in which every replica of `G`
+    is normal with a log of the same length (`reach_installed`). This is
+    the code's counterpart of the model's `reach_synced`.
+  - From there, `G` alone commits a REQUEST from a client the primary has no
+    record of. The command ends up in the primary's committed commands
+    (`commit_request_run`), the counterpart of `synced_extend`.
+
+  No step on such an event crashes (`step_live`, `Refine/Live.lean`). Each
+  step the runs take does what the paper says and sends what it should
+  (the `take_*` lemmas of `Refine/Did*.lean`): a timeout, a heartbeat,
+  START-VIEW-CHANGE, DO-VIEW-CHANGE, START-VIEW, REQUEST, PREPARE and
+  PREPARE-OK.
+
+  This is weak liveness: it says such runs exist, not that they happen.
+  For them to happen, `VsrServer` must deliver the timer events, and it
+  arms its timers by role. A replica that is not a normal primary always
+  has its inactivity timer running, and a normal primary its heartbeat
+  timer (`install_log/2`, and `reset_primary_inactivity_timer/1` in
+  `Vsr.Replica`). That much is read from the server's code, not proved.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx

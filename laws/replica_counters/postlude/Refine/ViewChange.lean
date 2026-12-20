@@ -12,12 +12,12 @@ open Lynx
 
 namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
-variable {c : Vrr.Config} {r₀ : Term}
+variable {c : Vrr.Config} {A : Term → Prop} {r₀ : Term}
 
 theorem Steps.snoc {p : Vrr.Replica c} {s s' s'' : Vrr.Sys c Term} :
-    Steps p s s' → Vrr.Step p s' s'' → Steps p s s''
-  | .refl, last => .step last .refl
-  | .step first rest, last => .step first (Steps.snoc rest last)
+    Steps A p s s' → Vrr.Step p s' s'' → Vrr.CmdsFrom A s' s'' → Steps A p s s''
+  | .refl, last, cf => .step last cf .refl
+  | .step first cf₀ rest, last, cf => .step first cf₀ (Steps.snoc rest last cf)
 
 theorem Keeps.trans {ks : List String} {u v w : Term} (a : Keeps ks u v) (b : Keeps ks v w) : Keeps ks u w :=
   fun k hk x h => b k hk x (a k hk x h)
@@ -61,13 +61,13 @@ theorem svc_card {p : Vrr.Replica c} {Q : List (Vrr.Replica c)}
 
 /-- What a handler leaves in view change: `PostAt` a system where `p` is in
 view change, with the names and counters of the code kept. -/
-def Live (d : Dispatcher) (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (r₀ : Term) (L : List Term) (w : Nat)
+def Live (A : Term → Prop) (d : Dispatcher) (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (r₀ : Term) (L : List Term) (w : Nat)
     (s : Vrr.Sys c Term) (v : Term) : Prop :=
-  ∃ s', PostAt ids p r₀ s s' v ∧ (∀ M ∈ s.msgs, M ∈ s'.msgs) ∧ (s'.procs p).viewNum = w ∧
+  ∃ s', PostAt A ids p r₀ s s' v ∧ Vrr.CmdsKept s s' ∧ (∀ M ∈ s.msgs, M ∈ s'.msgs) ∧ (s'.procs p).viewNum = w ∧
     (s'.procs p).status = .viewChange ∧ Named d ids p v ∧ ∃ C, Base v L L.length C
 
 theorem Live.post {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {L : List Term} {w : Nat}
-    {s : Vrr.Sys c Term} {v : Term} (live : Live d ids p r₀ L w s v) : Post ids p r₀ s v := by
+    {s : Vrr.Sys c Term} {v : Term} (live : Live A d ids p r₀ L w s v) : Post A ids p r₀ s v := by
   obtain ⟨s', post, -⟩ := live
   exact post.post
 
@@ -75,9 +75,9 @@ open Elixir.Vsr.Replica in
 /-- In view change, with START-VIEW-CHANGEs from `f` others and none sent
 yet, send DO-VIEW-CHANGE to the primary of the view (§6.2). -/
 theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {s : Vrr.Sys c Term} {v : Term} {L : List Term} {w : Nat} (live : Live (disp (depth + 2)) ids p r₀ L w s v) :
-    Returns (Live (disp (depth + 2)) ids p r₀ L w s) («maybe_send_do_view_change/1» (disp (depth + 2)) v) := by
-  obtain ⟨s', post, grow, view, vc, named, C, base⟩ := live
+    {s : Vrr.Sys c Term} {v : Term} {L : List Term} {w : Nat} (live : Live A (disp (depth + 2)) ids p r₀ L w s v) :
+    Yields (Live A (disp (depth + 2)) ids p r₀ L w s) («maybe_send_do_view_change/1» (disp (depth + 2)) v) := by
+  obtain ⟨s', post, kept, grow, view, vc, named, C, base⟩ := live
   have post' := post
   obtain ⟨steps, abs, mem, fixed, Lf, effects, ok⟩ := post'
   obtain ⟨Q, svcs, nodup, sent⟩ := mem.svcs
@@ -100,8 +100,8 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
         simp [hq, this, boolTerm, Erlang.erlang.«not/1», Term.true, Term.false]
       · simp [hq, Term.false]
     rw [cond]
-    simp only [Except.ok_bind, Except.pure_eq_ok, Returns_ok]
-    exact ⟨s', post, grow, view, vc, named, C, base⟩
+    simp only [Except.ok_bind, Except.pure_eq_ok, Yields_ok]
+    exact ⟨s', post, kept, grow, view, vc, named, C, base⟩
   obtain ⟨enough, unsent⟩ := go
   have cond : Except.andAlso (Except.ok (if (c.f : Int) ≤ Q.length then Term.true else Term.false))
       (Erlang.erlang.«not/1» (boolTerm (s'.procs p).dvcSent)) = .ok (.atom "true") := by
@@ -114,10 +114,7 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
   have hlen := logAbs.length
   simp only [abs.view, named.primary_for_view, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«is_map/1»,
     Except.guard_ok, Term.true]
-  rcases update_cases (.atom "do_view_change_sent") (.atom "true") E with updated | ⟨e, raised, ne⟩
-  case inr =>
-    simp only [raised, Except.error_bind, Returns_error]; exact ne
-  rw [updated, Except.ok_bind]
+  rw [update_bound abs.dvc, Except.ok_bind]
   let ps := s'.procs p
   let s₁ : Vrr.Sys c Term := ⟨Vrr.update s'.procs p { ps with dvcSent := true },
     s'.msgs ++ [.doViewChange ps.viewNum ps.log ps.lastNormalView ps.commitNum p.val]⟩
@@ -130,8 +127,8 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
     rw [same]
     exact ⟨abs.view.put (by decide), abs.status.put (by decide), abs.live, ⟨L, log'.put (by decide), logAbs⟩,
       abs.commit.put (by decide), abs.lnv.put (by decide), Bound.put_same, abs.op.put (by decide), abs.table_put _, abs.exec.put⟩
-  have post₁ : PostAt ids p r₀ s s₁ (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) :=
-    ⟨steps.snoc step, abs₁, (mem.put _).mono (by rw [same]) fun _ h => List.mem_append_left _ h,
+  have post₁ : PostAt A ids p r₀ s s₁ (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) :=
+    ⟨steps.snoc step (Vrr.CmdsKept.of_msgs step (by intro _ _ _ _ h; simp [s₁] at h)).from, abs₁, (mem.put _).mono (by rw [same]) fun _ h => List.mem_append_left _ h,
       fixed.put _, Lf, effects.put (by decide),
       ok.mono (fun _ h => List.mem_append_left _ h) (by rw [same]; exact List.prefix_refl _)⟩
   simp only [log', abs.lnv, abs.view, base.op, abs.commit, named.self, Except.pure_eq_ok, Except.ok_bind]
@@ -139,8 +136,8 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
   have named₁ := named.put (k := "do_view_change_sent") (.atom "true")
   unfold «send_to/3»
   refine ((emit_send (M := .doViewChange ps.viewNum ps.log ps.lastNormalView ps.commitNum p.val) post₁ ?_
-    (by simp [s₁])).and (emit_keeps base₁ _)).mono fun v'' ⟨h, base'', keeps''⟩ =>
-      ⟨s₁, h, fun _ m => List.mem_append_left _ (grow _ m), by rw [same]; exact view, by rw [same]; exact vc,
+    (by simp [s₁])).and_returns (emit_keeps base₁ _)).mono fun v'' ⟨h, base'', keeps''⟩ =>
+      ⟨s₁, h, kept.trans (Vrr.CmdsKept.step step (by rw [same])), fun _ m => List.mem_append_left _ (grow _ m), by rw [same]; exact view, by rw [same]; exact vc,
         named₁.keep keeps'' (by decide) (by decide) (by decide),
         C, base''⟩
   refine Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨ps.viewNum, L, ps.log, ps.lastNormalView, ps.commitNum, p,
@@ -152,13 +149,13 @@ model's `startViewChange`, which `wrap` makes a step. -/
 theorem start_view_change_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {s : Vrr.Sys c Term} {E : List (Term × Term)} {L : List Term} {C : Term} {w : Nat}
     (named : Named (disp (depth + 2)) ids p (.map E)) (base : Base (.map E) L L.length C)
-    (abs : Abs (.map E) (s.procs p)) (effects : Bound "effects" (.map E) .nil)
+    (abs : Abs (.map E) (s.procs p)) (mem : Mem ids p (.map E) s) (effects : Bound "effects" (.map E) .nil)
     (later : (s.procs p).viewNum < w)
     (wrap : ∀ s₁, Vrr.startViewChange p s s₁ w → Vrr.Step p s s₁) :
-    Returns (Live (disp (depth + 2)) ids p (.map E) L w s) («start_view_change/2» (disp (depth + 2)) (.map E) (.integer w)) := by
+    Yields (Live A (disp (depth + 2)) ids p (.map E) L w s) («start_view_change/2» (disp (depth + 2)) (.map E) (.integer w)) := by
   have effects0 : Bound "effects" (.map E) (Term.list []) := effects
   unfold «start_view_change/2»
-  refine Returns.bind (enter_view_eq named abs effects0 w) fun v₁ ⟨lnv, same, hlnv⟩ => ?_
+  refine Yields.bind (enter_view_eq named abs effects0 mem w) fun v₁ ⟨lnv, same, hlnv⟩ => ?_
   subst same hlnv
   have abs₁ := (enter_abs abs w).put (k := "effects") (Term.list [.atom "restart_primary_inactivity_timer"])
   have named₁ := (enter_named named (.integer w) (.integer ↑(entered (s.procs p) w).lastNormalView)).put
@@ -173,16 +170,17 @@ theorem start_view_change_post (depth : Nat) {ids : Vrr.Replica c → Term} {p :
   let s₁ : Vrr.Sys c Term := ⟨Vrr.update s.procs p (entered (s.procs p) w), s.msgs ++ [.startViewChange w p.val]⟩
   have step : Vrr.Step p s s₁ := wrap s₁ ⟨abs.live, later, rfl, rfl⟩
   have same : s₁.procs p = entered (s.procs p) w := by simp [s₁, Vrr.update]
-  have post₁ : PostAt ids p (.map E) s s₁ _ :=
-    ⟨.step step .refl, by rw [same]; exact abs₁, (Mem.empty _ (by simp only [enterMap]; puts)
+  have post₁ : PostAt A ids p (.map E) s s₁ _ :=
+    ⟨Steps.one step (by intro _ _ _ _ h; simp [s₁] at h), by rw [same]; exact abs₁, (Mem.empty _ (by simp only [enterMap]; puts)
       (by simp only [enterMap]; puts) (by simp only [enterMap]; puts)).put _,
       (enter_fixed (Fixed.refl _) _ _).put _, _, Bound.put_same,
       (SendsOk.nil _ _ _).other ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun _ _ h => by simp at h⟩⟩
-  refine Returns.bind ((broadcast_post (depth + 2) post₁ base₁ (M := .startViewChange w p.val) (fun to => ?_)
-      (by simp [s₁])).and (broadcast_keeps (depth + 2) base₁)) fun v₂ ⟨post₂, base₂, keeps₂⟩ => ?_
+  refine Yields.bind ((broadcast_post (depth + 2) post₁ base₁ (M := .startViewChange w p.val) (fun to => ?_)
+      (by simp [s₁])).and_returns (broadcast_keeps (depth + 2) base₁)) fun v₂ ⟨post₂, base₂, keeps₂⟩ => ?_
   · refine Or.inr (Or.inr (Or.inr (Or.inl ⟨w, p, ?_, ?_, ?_, rfl⟩))) <;>
       simp [Bound, Term.getMapKeys_map, Term.mapLookup]
-  exact maybe_send_dvc_post depth ⟨s₁, post₂, fun _ m => List.mem_append_left _ m, by rw [same]; rfl,
+  exact maybe_send_dvc_post depth ⟨s₁, post₂, Vrr.CmdsKept.step step (by rw [same]; rfl),
+    fun _ m => List.mem_append_left _ m, by rw [same]; rfl,
     by rw [same]; rfl, named₁.keep keeps₂ (by decide) (by decide) (by decide), _, base₂⟩
 
 open Elixir.Vsr.Replica in
@@ -192,7 +190,7 @@ theorem timeout_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     {r : Term} {L : List Term} {C : Term} (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length C) (abs : Abs r (s.procs p)) (mem : Mem ids p r s)
     (effects : Bound "effects" r .nil) :
-    Returns (Post ids p r s) («primary_inactivity_timeout_impl/1» (disp (depth + 2)) r) := by
+    Yields (Post A ids p r s) («primary_inactivity_timeout_impl/1» (disp (depth + 2)) r) := by
   obtain ⟨E, rfl⟩ := abs.map
   unfold «primary_inactivity_timeout_impl/1»
   rw [normal_primary?_eq named abs, Except.ok_bind]
@@ -202,14 +200,14 @@ theorem timeout_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Repli
     simp only [yes, boolTerm, member, Except.guard_ok]
     split
     · rename_i h; simp at h
-    · simp only [Except.pure_eq_ok, Returns_ok]; exact ⟨s, PostAt.start abs mem effects⟩
+    · simp only [Except.pure_eq_ok, Yields_ok]; exact ⟨s, PostAt.start abs mem effects⟩
   · have no := decide_eq_false np
     have member : (Term.atom "false").isMember [Term.atom "false", Term.atom "nil"] = .atom "true" := by rfl
     simp only [no, boolTerm, member, Except.guard_ok, Term.true, abs.view, Except.pure_eq_ok, Except.ok_bind,
       Erlang.erlang.«+/2_integers»]
     have cast : ((s.procs p).viewNum : Int) + 1 = (((s.procs p).viewNum + 1 : Nat) : Int) := by omega
     rw [cast]
-    refine (start_view_change_post depth named base abs effects (by omega) fun s₁ h =>
+    refine (start_view_change_post depth named base abs mem effects (by omega) fun s₁ h =>
       Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inl
         ⟨fun h' => np ⟨h'.1, h'.2.symm⟩, h⟩).mono fun _ h => h.post
 
@@ -224,10 +222,10 @@ theorem timeout_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Re
     (base : Base r L L.length C) (effects : Bound "effects" r .nil)
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r (.atom "primary_inactivity_timeout") =
       .ok (.tuple #[r', effs])) :
-    Refines ids p [] r r' effs :=
+    Refines A ids p [] r r' effs :=
   refines_of_route (fun s abs mem _ => by
     rw [route_timeout]
-    exact timeout_post depth named base abs mem effects) stepped
+    exact (timeout_post depth named base abs mem effects).returns) stepped
 
 theorem member_ids {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
     (named : Named d ids p r) (q : Vrr.Replica c) :
@@ -255,9 +253,9 @@ theorem member_ids {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Repl
 
 /-- Remembering the senders `Q'` of START-VIEW-CHANGEs of the view. -/
 theorem PostAt.put_svcs {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : Vrr.Sys c Term}
-    {E : List (Term × Term)} (post : PostAt ids p r₀ s s' (.map E)) {Q' : List (Vrr.Replica c)} (nodup : Q'.Nodup)
+    {E : List (Term × Term)} (post : PostAt A ids p r₀ s s' (.map E)) {Q' : List (Vrr.Replica c)} (nodup : Q'.Nodup)
     (sent : ∀ q ∈ Q', q ≠ p ∧ .startViewChange (s'.procs p).viewNum q.val ∈ s'.msgs) :
-    PostAt ids p r₀ s s' (.map (Term.mapPut (.atom "start_view_changes") (Term.list (Q'.map ids)) E)) := by
+    PostAt A ids p r₀ s s' (.map (Term.mapPut (.atom "start_view_changes") (Term.list (Q'.map ids)) E)) := by
   obtain ⟨steps, abs, ⟨-, ⟨O, oks, acked⟩, ⟨D, dvcs, held⟩⟩, fixed, L, effects, ok⟩ := post
   exact ⟨steps, abs.put _, ⟨⟨Q', Bound.put_same, nodup, sent⟩, ⟨O, oks.put (by decide), acked⟩,
     ⟨D, dvcs.put (by decide), held⟩⟩, fixed.put _, L, effects.put (by decide), ok⟩
@@ -266,10 +264,10 @@ open Elixir.Vsr.Replica in
 /-- Counting a START-VIEW-CHANGE from `q` of the view, then sending
 DO-VIEW-CHANGE once there are `f` (§6.2). -/
 theorem count_svc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica c}
-    {s : Vrr.Sys c Term} {v : Term} {L : List Term} {w : Nat} (live : Live (disp (depth + 2)) ids p r₀ L w s v)
+    {s : Vrr.Sys c Term} {v : Term} {L : List Term} {w : Nat} (live : Live A (disp (depth + 2)) ids p r₀ L w s v)
     (sent : .startViewChange w q.val ∈ s.msgs) :
-    Returns (Live (disp (depth + 2)) ids p r₀ L w s) («count_start_view_change/2» (disp (depth + 2)) v (ids q)) := by
-  obtain ⟨s', post, grow, view, vc, named, C, base⟩ := live
+    Yields (Live A (disp (depth + 2)) ids p r₀ L w s) («count_start_view_change/2» (disp (depth + 2)) v (ids q)) := by
+  obtain ⟨s', post, kept, grow, view, vc, named, C, base⟩ := live
   have m : .startViewChange (s'.procs p).viewNum q.val ∈ s'.msgs := view ▸ grow _ sent
   obtain ⟨E, rfl⟩ := post.2.1.map
   obtain ⟨Q, svcs, nodup, others⟩ := post.2.2.1.svcs
@@ -298,7 +296,7 @@ theorem count_svc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.R
     by_cases h1 : q = p <;> by_cases h2 : q ∈ Q <;> simp [h1, h2, boolTerm, Except.orElse, Term.true, Term.false]
   rw [h9, Except.ok_bind]
   have put : ∀ X : Term, X = Term.list (Q'.map ids) →
-      Returns (Live (disp (depth + 2)) ids p r₀ L w s) (do
+      Yields (Live A (disp (depth + 2)) ids p r₀ L w s) (do
         let _22 ← Except.guard (Erlang.erlang.«is_map/1» (Term.map E))
           (fun _ => Erlang.maps.«update/3» (Term.atom "start_view_changes") X (Term.map E))
           fun _ => Except.error (Exception.error (Term.tuple #[Term.atom "badmap", Term.map E]))
@@ -307,7 +305,7 @@ theorem count_svc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.R
     simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
     obtain ⟨S, votes⟩ := base.votes
     rw [update_bound votes, Except.ok_bind]
-    exact maybe_send_dvc_post depth ⟨s', post.put_svcs nodup' sent', grow, view, vc, named.put _, _,
+    refine maybe_send_dvc_post depth ⟨s', post.put_svcs nodup' sent', kept, grow, view, vc, named.put _, _,
       base.put_votes _⟩
   by_cases hq : q = p ∨ q ∈ Q
   · have := decide_eq_true hq
@@ -328,7 +326,7 @@ theorem svc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
     {r e : Term} {w : Nat} {L : List Term} {C : Term} (event : SvcEvent ids e w q)
     (named : Named (disp (depth + 2)) ids p r) (base : Base r L L.length C) (abs : Abs r (s.procs p))
     (mem : Mem ids p r s) (effects : Bound "effects" r .nil) (sent : .startViewChange w q.val ∈ s.msgs) :
-    Returns (Post ids p r s) («start_view_change_impl/2» (disp (depth + 2)) e r) := by
+    Yields (Post A ids p r s) («start_view_change_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
   unfold «start_view_change_impl/2»
@@ -337,7 +335,7 @@ theorem svc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
   by_cases later : (s.procs p).viewNum < w
   · have : ((s.procs p).viewNum : Int) < w := by omega
     simp only [this, ↓reduceIte, Term.true]
-    refine Returns.bind (start_view_change_post depth named base abs effects later fun s₁ h =>
+    refine Yields.bind (start_view_change_post (A := A) depth named base abs mem effects later fun s₁ h =>
       Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inr <| Or.inl ⟨w, Or.inl ⟨q.val, sent⟩, h⟩)
       fun v live => ?_
     exact (count_svc_post depth live sent).mono fun _ h => h.post
@@ -346,15 +344,15 @@ theorem svc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
     by_cases current : w = (s.procs p).viewNum ∧ (s.procs p).status = .viewChange
     · obtain ⟨rfl, vc⟩ := current
       simp only [vc, statusTerm_viewChange, status_eq, ↓reduceIte, Term.true, Except.andAlso_true]
-      exact (count_svc_post depth ⟨s, PostAt.start abs mem effects, fun _ h => h, rfl, vc, named, C, base⟩
+      exact (count_svc_post depth ⟨s, PostAt.start abs mem effects, Vrr.CmdsKept.refl s, fun _ h => h, rfl, vc, named, C, base⟩
         sent).mono fun _ h => h.post
     · by_cases hv : w = (s.procs p).viewNum
       · have hs : (s.procs p).status ≠ .viewChange := fun h => current ⟨hv, h⟩
         simp only [hv, ↓reduceIte, Term.true, Except.andAlso_true, statusTerm_viewChange, status_eq, hs,
-          Except.ok_bind, Term.false, Except.pure_eq_ok, Returns_ok]
+          Except.ok_bind, Term.false, Except.pure_eq_ok, Yields_ok]
         exact ⟨s, PostAt.start abs mem effects⟩
       · have : ¬ (w : Int) = (s.procs p).viewNum := by omega
-        simp only [this, ↓reduceIte, Except.andAlso_false, Except.ok_bind, Except.pure_eq_ok, Returns_ok]
+        simp only [this, ↓reduceIte, Except.andAlso_false, Except.ok_bind, Except.pure_eq_ok, Yields_ok]
         exact ⟨s, PostAt.start abs mem effects⟩
 
 open Elixir.Vsr.Replica in
@@ -371,9 +369,9 @@ theorem svc_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Repl
     {r e r' effs : Term} {w : Nat} {L : List Term} {C : Term} (event : SvcEvent ids e w q)
     (named : Named (disp (depth + 2)) ids p r) (base : Base r L L.length C) (effects : Bound "effects" r .nil)
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
-    Refines ids p [.startViewChange w q.val] r r' effs :=
+    Refines A ids p [.startViewChange w q.val] r r' effs :=
   refines_of_route (fun s abs mem known => by
     rw [route_svc depth event]
-    exact svc_post depth event named base abs mem effects (known _ (by simp))) stepped
+    exact (svc_post depth event named base abs mem effects (known _ (by simp))).returns) stepped
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine
