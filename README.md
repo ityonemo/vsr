@@ -231,10 +231,18 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   A replica as a server first starts it holds of the model's initial state
   (`fresh_holds`, `Refine/Fresh.lean`), given that its configuration names
   the others as the model does. Facts about the model, such as a message's
-  commit-number being within its log, come from the model's invariant. Not
-  yet proved: that a restart from the disk holds of the model's restart,
-  and the composition of replicas into a cluster whose network carries the
-  messages the model's does.
+  commit-number being within its log, come from the model's invariant.
+
+  The replicas compose (`cluster_refines`, `Refine/Cluster.lean`). A cluster
+  is a replica for each of the model's and a network of the sends so far.
+  A message stays on the network once delivered, so it may be delivered
+  again or never. A run starts from fresh replicas and an empty network.
+  Each step has a replica take a protocol message addressed to it, a
+  client's request or a timer, and its sends join the network. Every such
+  run is matched by a reachable state of `Vrr`. So the model's Agreement
+  (S1) holds of the code (`cluster_agreement`): the commands of any two
+  replicas' committed entries are one a prefix of the other's. A step that
+  crashes is left out; restarts from the disk are not yet proved.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx
