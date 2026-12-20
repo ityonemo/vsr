@@ -15,9 +15,10 @@ defmodule Vsr.Replica do
   The effects, which must be carried out in the order given:
 
     * `{:persist, durable_state, log_write}` — write the durable state, and
-      the change to the log since the last write (`nil` for none), to stable
-      storage in one atomic write (§8). It precedes every message whose
-      content depends on it, and closes every step that changed either.
+      the change to the log (`nil` for none), to stable storage in one atomic
+      write (§8). A step that changed either begins its effects with one
+      persist of the state it ends in, so nothing leaves the replica before
+      the disk holds the step's outcome.
     * `{:send, node_id, message}` — send a VSR message to another replica
     * `{:reply, client_id, message}` — send a `Vsr.Message.Reply` or a
       `Vsr.Message.RequestNumber` to a client
@@ -189,8 +190,8 @@ defmodule Vsr.Replica do
         op_number: length(entries),
         commit_number: 0
     }
-    |> apply_committed_operations(durable.commit_number, false)
     |> rebuild_client_table()
+    |> apply_committed_operations(durable.commit_number, false)
   end
 
   @doc """
@@ -199,17 +200,19 @@ defmodule Vsr.Replica do
   """
   @spec step(t(), event()) :: {t(), [effect()]}
   def step(%__MODULE__{effects: [], log_write: nil} = replica, event) do
-    durable = durable_state(replica)
     stepped = route(event, replica)
+    effects = Enum.reverse(stepped.effects)
+    durable = durable_state(stepped)
 
-    # §8 (correction): a change to the durable state or the log reaches the
-    # disk even when the step sends nothing, so that a restart loses nothing.
-    stepped =
-      if durable_state(stepped) == durable and stepped.log_write == nil,
-        do: stepped,
-        else: emit_persist(stepped)
+    # SPECIFICATION.md §8 (correction): the step's outcome reaches the disk in
+    # one write before any of its effects, so a crash part way through them
+    # restarts the replica either before the step or after it.
+    effects =
+      if durable == durable_state(replica) and stepped.log_write == nil,
+        do: effects,
+        else: [{:persist, durable, stepped.log_write} | effects]
 
-    {%{stepped | effects: []}, Enum.reverse(stepped.effects)}
+    {%{stepped | effects: [], log_write: nil}, effects}
   end
 
   @doc "The state that must be durable before the replica sends anything (§8)."
@@ -274,10 +277,11 @@ defmodule Vsr.Replica do
        when request.request_number < recorded,
        do: replica
 
-  # The recorded request, already executed: re-send its REPLY.
+  # The recorded request, already executed: re-send its REPLY, the recorded
+  # request number with its recorded result.
   defp primary_request({:ok, {recorded, {:executed, result}}}, request, replica)
        when request.request_number == recorded,
-       do: emit_reply(replica, request.client_id, request.request_number, result)
+       do: emit_reply(replica, request.client_id, recorded, result)
 
   # The recorded request, not yet executed: drop it.
   defp primary_request({:ok, {recorded, :pending}}, request, replica)
@@ -579,7 +583,7 @@ defmodule Vsr.Replica do
     }
 
     if reply? and primary?(replica),
-      do: committed |> emit_persist() |> emit_replies(executed),
+      do: emit_replies(committed, executed),
       else: committed
   end
 
@@ -1083,8 +1087,8 @@ defmodule Vsr.Replica do
   defp replace_log(replica, entries),
     do: %{replica | log: entries, log_write: {:replace, entries}}
 
-  # The log's change since the last write to disk, as one write: an append to
-  # it, or a replacement of all of it.
+  # The log's change since the step began, as one write: an append to it, or
+  # a replacement of all of it.
   defp pending_append(nil, entry), do: {:append, [entry]}
   defp pending_append({:append, entries}, entry), do: {:append, entries ++ [entry]}
   defp pending_append({:replace, entries}, entry), do: {:replace, entries ++ [entry]}
@@ -1107,17 +1111,10 @@ defmodule Vsr.Replica do
   defp broadcast(replica, message) do
     replica.replicas
     |> MapSet.to_list()
-    |> Enum.reduce(emit_persist(replica), &emit(&2, {:send, &1, message}))
+    |> Enum.reduce(replica, &emit(&2, {:send, &1, message}))
   end
 
-  # SPECIFICATION.md §8 (correction): the state is durable before any message leaves.
-  defp send_to(replica, node_id, message),
-    do: replica |> emit_persist() |> emit({:send, node_id, message})
-
-  # SPECIFICATION.md §8 (correction): the durable state and the log reach the
-  # disk together, so that a restart finds them as one step left them.
-  defp emit_persist(replica),
-    do: emit(%{replica | log_write: nil}, {:persist, durable_state(replica), replica.log_write})
+  defp send_to(replica, node_id, message), do: emit(replica, {:send, node_id, message})
 
   defp emit(replica, effect), do: %{replica | effects: [effect | replica.effects]}
 end

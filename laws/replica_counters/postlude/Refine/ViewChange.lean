@@ -22,11 +22,8 @@ theorem Steps.snoc {p : Vrr.Replica c} {s s' s'' : Vrr.Sys c Term} :
 theorem Keeps.trans {ks : List String} {u v w : Term} (a : Keeps ks u v) (b : Keeps ks v w) : Keeps ks u w :=
   fun k hk x h => b k hk x (a k hk x h)
 
-theorem Keeps.mono {ks ks' : List String} {v v' : Term} (keeps : Keeps ks v v') (sub : ∀ k ∈ ks, k ∈ ks') :
-    Keeps ks' v v' := fun k hk x h => keeps k (fun mem => hk (sub k mem)) x h
-
 /-- Keys an emission leaves. -/
-def emitKeys : List String := ["effects", "log_write"]
+def emitKeys : List String := ["effects"]
 
 theorem emit_keeps {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) (x : Term) :
     Returns (fun v' => Base v' L O C ∧ Keeps emitKeys v v') (Elixir.Vsr.Replica.«emit/2» v x) := by
@@ -36,30 +33,14 @@ theorem emit_keeps {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base 
   exact ⟨base.put_effects _, fun k hk y h => h.put fun eq => hk (eq ▸ by simp [emitKeys])⟩
 
 open Elixir.Vsr.Replica in
-theorem emit_persist_keeps {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) :
-    Returns (fun v' => Base v' L O C ∧ Keeps emitKeys v v') («emit_persist/1» v) := by
-  obtain ⟨E, rfl⟩ := base.map
-  unfold «emit_persist/1»
-  dsimp only
-  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  refine Returns.bind (Q := fun v' => Base v' L O C ∧ Keeps emitKeys (.map E) v') ?_ fun v' ⟨base', keeps⟩ => ?_
-  · rcases update_cases (.atom "log_write") (.atom "nil") E with updated | ⟨e, raised, ne⟩
-    · rw [updated, Returns_ok]
-      exact ⟨base.put, fun k hk y h => h.put fun eq => hk (eq ▸ by simp [emitKeys])⟩
-    · rw [raised, Returns_error]; exact ne
-  refine Returns.bind (durable_total _) fun _ _ => ?_
-  read_any
-  exact (emit_keeps base' _).mono fun _ ⟨b, k⟩ => ⟨b, Keeps.trans keeps k⟩
-
-open Elixir.Vsr.Replica in
 theorem broadcast_keeps (depth : Nat) {v m : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) :
     Returns (fun v' => Base v' L O C ∧ Keeps emitKeys v v') («broadcast/2» (disp depth) v m) := by
   obtain ⟨R, Ms, replicas, set⟩ := base.replicas
   obtain ⟨keys, keys_eq⟩ := mapset_to_list (disp depth) set
   unfold «broadcast/2»
   simp only [replicas, Except.pure_eq_ok, Except.ok_bind, keys_eq]
-  refine Returns.bind (emit_persist_keeps base) fun v' holds => ?_
-  refine reduce_list _ (fun a => Base a L O C ∧ Keeps emitKeys v a) _ (fun x a holds => ?_) keys v' holds
+  refine reduce_list _ (fun a => Base a L O C ∧ Keeps emitKeys v a) _ (fun x a holds => ?_) keys v
+    ⟨base, Keeps.refl _ _⟩
   simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-broadcast/2-fun-0-/2».pure]
   unfold «-broadcast/2-fun-0-/3»
   exact (emit_keeps holds.1 _).mono fun _ ⟨b, k⟩ => ⟨b, Keeps.trans holds.2 k⟩
@@ -102,7 +83,7 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
   obtain ⟨Q, svcs, nodup, sent⟩ := mem.svcs
   obtain ⟨E, rfl⟩ := abs.map
   unfold «maybe_send_do_view_change/1»
-  simp only [svcs, named.size, abs.dvc vc, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«length/1_list»]
+  simp only [svcs, named.size, abs.dvc, Except.pure_eq_ok, Except.ok_bind, Erlang.erlang.«length/1_list»]
   have hf : ((c.n : Int) - 1).tdiv 2 = c.f := by
     rw [Int.tdiv_eq_ediv_of_nonneg (by simp [Vrr.Config.n]; omega)]
     simp only [Vrr.Config.n]
@@ -148,19 +129,19 @@ theorem maybe_send_dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vr
   have abs₁ : Abs (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) (s₁.procs p) := by
     rw [same]
     exact ⟨abs.view.put (by decide), abs.status.put (by decide), abs.live, ⟨L, log'.put (by decide), logAbs⟩,
-      abs.commit.put (by decide), fun h => (abs.lnv h).put (by decide), fun _ => Bound.put_same, abs.op.put (by decide), abs.table_put _⟩
+      abs.commit.put (by decide), abs.lnv.put (by decide), Bound.put_same, abs.op.put (by decide), abs.table_put _, abs.exec.put⟩
   have post₁ : PostAt ids p r₀ s s₁ (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) :=
     ⟨steps.snoc step, abs₁, (mem.put _).mono (by rw [same]) fun _ h => List.mem_append_left _ h,
-      fixed.put _, Lf, effects.put (by decide), ok.mono fun _ h => List.mem_append_left _ h⟩
-  simp only [log', abs.lnv vc, abs.view, base.op, abs.commit, named.self, Except.pure_eq_ok, Except.ok_bind]
+      fixed.put _, Lf, effects.put (by decide),
+      ok.mono (fun _ h => List.mem_append_left _ h) (by rw [same]; exact List.prefix_refl _)⟩
+  simp only [log', abs.lnv, abs.view, base.op, abs.commit, named.self, Except.pure_eq_ok, Except.ok_bind]
   have base₁ : Base (.map (Term.mapPut (.atom "do_view_change_sent") (.atom "true") E)) L L.length C := base.put
   have named₁ := named.put (k := "do_view_change_sent") (.atom "true")
   unfold «send_to/3»
-  refine Returns.bind ((emit_persist_post post₁).and (emit_persist_keeps base₁)) fun v' ⟨post', base', keeps'⟩ => ?_
-  refine ((emit_send (M := .doViewChange ps.viewNum ps.log ps.lastNormalView ps.commitNum p.val) post' ?_
-    (by simp [s₁])).and (emit_keeps base' _)).mono fun v'' ⟨h, base'', keeps''⟩ =>
+  refine ((emit_send (M := .doViewChange ps.viewNum ps.log ps.lastNormalView ps.commitNum p.val) post₁ ?_
+    (by simp [s₁])).and (emit_keeps base₁ _)).mono fun v'' ⟨h, base'', keeps''⟩ =>
       ⟨s₁, h, fun _ m => List.mem_append_left _ (grow _ m), by rw [same]; exact view, by rw [same]; exact vc,
-        named₁.keep (Keeps.trans keeps' keeps'') (by decide) (by decide) (by decide),
+        named₁.keep keeps'' (by decide) (by decide) (by decide),
         C, base''⟩
   refine Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨ps.viewNum, L, ps.log, ps.lastNormalView, ps.commitNum, p,
     ?_, ?_, ?_, logAbs, ?_, ?_, ?_, ?_, rfl⟩)))) <;> simp [Bound, Term.getMapKeys_map, Term.mapLookup, hlen, ps]
@@ -196,7 +177,7 @@ theorem start_view_change_post (depth : Nat) {ids : Vrr.Replica c → Term} {p :
     ⟨.step step .refl, by rw [same]; exact abs₁, (Mem.empty _ (by simp only [enterMap]; puts)
       (by simp only [enterMap]; puts) (by simp only [enterMap]; puts)).put _,
       (enter_fixed (Fixed.refl _) _ _).put _, _, Bound.put_same,
-      (SendsOk.nil _ _).other fun to m h => by simp at h⟩
+      (SendsOk.nil _ _ _).other ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun _ _ h => by simp at h⟩⟩
   refine Returns.bind ((broadcast_post (depth + 2) post₁ base₁ (M := .startViewChange w p.val) (fun to => ?_)
       (by simp [s₁])).and (broadcast_keeps (depth + 2) base₁)) fun v₂ ⟨post₂, base₂, keeps₂⟩ => ?_
   · refine Or.inr (Or.inr (Or.inr (Or.inl ⟨w, p, ?_, ?_, ?_, rfl⟩))) <;>

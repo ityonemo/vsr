@@ -136,10 +136,9 @@ theorem get_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.R
       Or.inr <| Or.inr <| Or.inl ⟨normal, n, q.val, sent, fun h => ne (Fin.ext h), by omega, rfl, rfl⟩
   have post₁ : PostAt ids p (.map E) s s₁ (.map E) :=
     ⟨.step step .refl, abs, mem.mono rfl fun _ h => List.mem_append_left _ h, Fixed.refl _, [], effects,
-      SendsOk.nil _ _⟩
+      SendsOk.nil _ _ _⟩
   unfold «send_to/3»
-  refine Returns.bind (emit_persist_post post₁) fun v' post' => ?_
-  refine (emit_send (M := M) post' ?_ (by simp [s₁])).mono fun _ h => h.post
+  refine (emit_send (M := M) post₁ ?_ (by simp [s₁])).mono fun _ h => h.post
   have drop1 : n + 1 - 1 = n := by omega
   rw [drop1] at logAbs₁
   have start : ps.log.length - (ps.log.drop n).length + 1 = n + 1 := by

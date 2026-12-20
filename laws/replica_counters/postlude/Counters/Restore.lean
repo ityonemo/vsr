@@ -227,8 +227,8 @@ theorem restore_map (depth : Nat) {E D : List (Term × Term)} {l : List Term} {c
     · exact absurd rfl hne
     · obtain rfl : x = dv := (List.cons.inj (hx.symm.trans hdv)).1
       puts
-  refine Returns.bind (apply_committed_restore depth base c nonneg) fun v1 ⟨base1, keeps1⟩ => ?_
-  refine (rebuild_keeps (depth + 2) base1 nonneg).mono fun v2 ⟨base2, keeps2⟩ =>
+  refine Returns.bind (rebuild_keeps (depth + 2) base (Int.le_refl 0)) fun v1 ⟨base1, keeps1⟩ => ?_
+  refine (apply_committed_restore depth base1 c nonneg).mono fun v2 ⟨base2, keeps2⟩ =>
     ⟨base2.log, base2.op, fun k hk x hx => ?_⟩
   by_cases same : k = "commit_number"
   · subst same

@@ -58,21 +58,6 @@ theorem Final.put_log_write {entries : List (Term × Term)} (y : Term) (holds : 
   exact ⟨struct.put (by decide), ⟨L, C, log.put (by decide), op.put (by decide), commit.put (by decide), le⟩,
     ⟨E, effects.put (by decide)⟩⟩
 
-open Elixir.Vsr.Replica in
-theorem emit_persist_final {v : Term} (holds : Final v) : Returns Final («emit_persist/1» v) := by
-  obtain ⟨entries, rfl⟩ := holds.map
-  unfold «emit_persist/1»
-  dsimp only
-  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  refine Returns.bind (Q := Final) ?_ fun v' final' => ?_
-  · rcases update_cases (.atom "log_write") (.atom "nil") entries with updated | ⟨e, raised, ne⟩
-    · rw [updated, Returns_ok]; exact holds.put_log_write _
-    · rw [raised, Returns_error]; exact ne
-  refine Returns.bind (durable_total _) fun _ _ => ?_
-  refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
-    fun _ => ?_
-  exact emit_final final' _
-
 /-- What the counters law needs of a step: it returns `{stepped, effects}`
 with consistent counters. -/
 def Stepped (v : Term) : Prop :=
@@ -129,25 +114,31 @@ theorem step_of_route (d : Dispatcher) {r event : Term}
       unfold Bound
       rw [Term.getMapKeys_single, found (.atom "effects", .nil) (by simp)]
       rfl
-    refine Returns.bind (durable_total _) fun durable _ => ?_
     refine Returns.bind (route entries rfl effects) fun stepped final => ?_
+    obtain ⟨entries', rfl⟩ := final.map
+    obtain ⟨l, effects'⟩ := final.effects
+    simp only [effects', Except.pure_eq_ok, Except.ok_bind]
+    refine Returns.bind (reverse_total d l) fun reversed _ => ?_
+    refine Returns.bind (durable_total _) fun durable _ => ?_
     refine Returns.bind (durable_total _) fun durable' _ => ?_
     refine Returns.bind (Q := fun _ => True) (andAlso_total _ (by simp [Erlang.erlang.«==/2»])
       (read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
         fun _ => by simp [Erlang.erlang.«==/2»])) fun _ _ => ?_
-    refine Returns.bind (Q := Final) ?_ fun persisted pfinal => ?_
+    refine Returns.bind (Q := fun _ => True) ?_ fun _ _ => ?_
     · split
       all_goals first
-        | exact emit_persist_final final
-        | (simp only [Except.pure_eq_ok, Returns_ok]; exact final)
+        | (simp only [Except.pure_eq_ok, Returns_ok])
+        | (refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
+            fun _ => ?_; simp)
         | simp
-    · obtain ⟨entries'', rfl⟩ := pfinal.map
-      obtain ⟨l, effects⟩ := pfinal.effects
-      simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound effects,
-        Except.ok_bind, Except.pure_eq_ok, effects]
-      refine Returns.bind (reverse_total d l) fun reversed _ => ?_
-      simp only [Returns_ok]
-      exact ⟨_, _, rfl, counters_of_final (pfinal.put_effects [])⟩
+    · simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound effects', Except.ok_bind]
+      rcases update_cases (.atom "log_write") (.atom "nil") (Term.mapPut (.atom "effects") .nil entries')
+        with updated | ⟨e, raised, ne⟩
+      · rw [updated]
+        simp only [Except.ok_bind, Returns_ok]
+        exact ⟨_, _, rfl, counters_of_final ((final.put_effects []).put_log_write _)⟩
+      · rw [raised]
+        simp only [Except.error_bind, Returns_error]; exact ne
   · simp
 
 end Elixir.Vsr.Laws.ReplicaCountersTest

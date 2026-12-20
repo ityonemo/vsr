@@ -238,18 +238,6 @@ macro "read_any" : tactic =>
   `(tactic| refine Returns.bind (Q := fun _ => True)
       (by repeat' (first | (simp_all [Erlang.elixir_erl_pass.«no_parens_remote/2»]; done) | split)) fun _ _ => ?_)
 
-open Elixir.Vsr.Replica in
-theorem emit_persist_inv {v : Term} (holds : Inv v) : Returns Inv («emit_persist/1» v) := by
-  obtain ⟨entries, rfl⟩ := Inv_map holds
-  unfold «emit_persist/1»
-  dsimp only
-  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  refine Returns.bind (update_log_write_inv _ holds) fun v' inv' => ?_
-  refine Returns.bind (durable_returns entries) fun durable _ => ?_
-  read_any
-  obtain ⟨v'', emitted, inv⟩ := emit_inv _ inv'
-  rw [emitted, Returns_ok]; exact inv
-
 theorem reverse_returns (d : Dispatcher) (l : List Term) :
     Returns (fun _ => True) (Elixir.Enum.«reverse/1» d (Term.list l)) := by
   unfold Elixir.Enum.«reverse/1»
@@ -281,11 +269,14 @@ theorem step_grn (d : Dispatcher) {r : Term} (client : Term) (holds : Counters r
   · rename_i matched
     have inv := Inv_of_step_entry holds matched
     obtain ⟨entries, rfl⟩ := Inv_map inv
-    refine Returns.bind (durable_returns entries) fun durable _ => ?_
     rw [route_grn]
     refine Returns.bind (get_request_number_inv client inv) fun stepped inv => ?_
     obtain ⟨entries', rfl⟩ := Inv_map inv
+    obtain ⟨l, effects⟩ := inv.2
+    simp only [effects, Except.pure_eq_ok, Except.ok_bind]
+    refine Returns.bind (reverse_returns d l) fun reversed _ => ?_
     refine Returns.bind (durable_returns entries') fun durable' _ => ?_
+    refine Returns.bind (durable_returns entries) fun durable _ => ?_
     refine Returns.bind (Q := fun _ => True) ?_ fun _ _ => ?_
     · rw [Except.andAlso_eq]
       refine Returns.bind (Q := fun _ => True) (by simp [Erlang.erlang.«==/2»]) fun _ _ => ?_
@@ -294,19 +285,18 @@ theorem step_grn (d : Dispatcher) {r : Term} (client : Term) (holds : Counters r
         simp [Erlang.erlang.«==/2»]
       · simp
       · simp
-    refine Returns.bind (Q := Inv) ?_ fun persisted pinv => ?_
+    refine Returns.bind (Q := fun _ => True) ?_ fun _ _ => ?_
     · split
       all_goals first
-        | exact emit_persist_inv inv
-        | (simp only [Except.pure_eq_ok, Returns_ok]; exact inv)
+        | (simp only [Returns_ok])
+        | (read_any; simp)
         | simp
-    · obtain ⟨entries'', rfl⟩ := Inv_map pinv
-      obtain ⟨l, effects⟩ := pinv.2
-      simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, Erlang.maps.update_of_getMapKeys effects,
-        Except.ok_bind, Except.pure_eq_ok, effects]
-      refine Returns.bind (reverse_returns d l) fun reversed _ => ?_
+    · simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, Erlang.maps.update_of_getMapKeys effects,
+        Except.ok_bind]
+      have inv' := Inv_set_effects [] inv
+      refine Returns.bind (update_log_write_inv _ inv') fun v inv'' => ?_
       simp only [Returns_ok]
-      exact ⟨_, _, rfl, counters_of_Counters (Inv_set_effects [] pinv).1⟩
+      exact ⟨_, _, rfl, counters_of_Counters inv''.1⟩
   · simp
 
 theorem grn_law (replica client_id : Term)

@@ -150,8 +150,7 @@ theorem apply_committed_base (depth : Nat) {v : Term} {L : List Term} {O : Int} 
     try simp only [Except.guard_ok]
     split
     · simpa using ⟨n, base', Or.inr rfl⟩
-    · refine Returns.bind (emit_persist_base base') fun _ base'' => ?_
-      exact (emit_replies_base _ base'' executed _ rfl).mono fun _ b => ⟨n, b, Or.inr rfl⟩
+    · exact (emit_replies_base _ base' executed _ rfl).mono fun _ b => ⟨n, b, Or.inr rfl⟩
 
 /-- A replica whose op-number is its log's length and whose commit-number is
 at most that in Erlang's term order. -/

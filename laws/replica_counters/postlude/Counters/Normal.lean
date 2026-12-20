@@ -317,7 +317,7 @@ theorem primary_request_final (depth : Nat) {v : Term} (holds : Rep v) (found re
     | (simpa using final)
     | exact process_new_request_final depth ⟨L, O, C, base, good⟩ _
     | (refine guard_returns ?_ ?_ ?_; guarded)
-    | (read; read; exact (emit_reply_base base _ _ _).mono fun _ b => Final.of_good b good)
+    | (read; exact (emit_reply_base base _ _ _).mono fun _ b => Final.of_good b good)
     | split
     | simp; done)
 

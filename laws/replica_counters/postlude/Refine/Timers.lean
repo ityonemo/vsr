@@ -37,8 +37,7 @@ theorem broadcast_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
   obtain ⟨keys, keys_eq⟩ := mapset_to_list (disp depth) set
   unfold «broadcast/2»
   simp only [replicas, Except.pure_eq_ok, Except.ok_bind, keys_eq]
-  refine Returns.bind (emit_persist_post post) fun v' post' => ?_
-  refine reduce_list _ (PostAt ids p r₀ s s') _ (fun x a holds => ?_) keys v' post'
+  refine reduce_list _ (PostAt ids p r₀ s s') _ (fun x a holds => ?_) keys v post
   simp only [disp, Erlang.program.«Elixir.Vsr.Replica:-broadcast/2-fun-0-/2».pure]
   unfold «-broadcast/2-fun-0-/3»
   exact emit_send holds (abs x) sent
@@ -57,7 +56,10 @@ theorem get_request_number_post {ids : Vrr.Replica c → Term} {p : Vrr.Replica 
     · simp only [Erlang.maps.«find/2»]
       repeat' (first | (simp_all; done) | (simp only [Except.ok_bind]) | split)
     read_any
-    exact (emit_other post fun to m h => by simp at h).mono fun _ h => h.post
+    exact (emit_other post ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun _ _ h => by
+      simp only [Term.tuple.injEq, Array.mk.injEq, List.cons.injEq, and_true, true_and] at h
+      obtain ⟨-, rfl⟩ := h
+      simp [Bound, Term.getMapKeys_map, Term.mapLookup]⟩).mono fun _ h => h.post
   · simp
 
 open Elixir.Vsr.Replica in
@@ -80,12 +82,12 @@ theorem heartbeat_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
     have step : Vrr.Step p s s₁ := Or.inr <| Or.inl ⟨np.1, np.2.symm, rfl, rfl⟩
     have post₁ : PostAt ids p (.map E) s s₁ (.map E) :=
       ⟨.step step .refl, abs, mem.mono rfl fun _ h => List.mem_append_left _ h, Fixed.refl _, [], effects,
-        SendsOk.nil _ _⟩
+        SendsOk.nil _ _ _⟩
     refine Returns.bind (broadcast_post depth post₁ base (M := .commit (s.procs p).viewNum (s.procs p).commitNum)
       (fun to => ?_) (by simp [s₁])) fun v' post' => ?_
     · refine Or.inr (Or.inr (Or.inl ⟨_, _, ?_, ?_, ?_, rfl⟩)) <;>
         simp [Bound, Term.getMapKeys_map, Term.mapLookup]
-    exact (emit_other post' fun to m h => by simp at h).mono fun _ h => h.post
+    exact (emit_other post' ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun _ _ h => by simp at h⟩).mono fun _ h => h.post
   · have no := decide_eq_false np
     have member : (Term.atom "false").isMember [Term.atom "false", Term.atom "nil"] = .atom "true" := by rfl
     simp only [no, boolTerm, member, Except.guard_ok, Term.true, Except.pure_eq_ok, Returns_ok]

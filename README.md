@@ -224,6 +224,9 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   holds at the start. Besides the abstraction it asks that:
   - the client table agrees with the log (SPECIFICATION.md §6.5): each log
     entry's request is at most its client's record;
+  - the state machine is the result of executing the committed commands in
+    order, from its initial state, and every result in the client table is
+    what its request returned at its place in them;
   - the counters are consistent;
   - the replica names the others as the model does. No step changes its
     node id, cluster size or set of replicas.
@@ -233,16 +236,59 @@ The laws use [Lynx](https://hex.pm/packages/lynx) and run with
   the others as the model does. Facts about the model, such as a message's
   commit-number being within its log, come from the model's invariant.
 
+  A step writes to disk once, as its first effect, if it changed the log or
+  the durable state (`{:persist, durable, log_write}`). So a disk that held
+  the replica before the step holds it after any part of the step's effects
+  but none, and holds the replica before the step if none of them ran. A
+  replica that restarts from a disk that held a replica, as
+  `VsrServer.init/1` restores it, holds of the model's state as that replica
+  did (`reboot_holds`, `Refine/Restart.lean`). A restart is thus no step of
+  the model, which is its `restart`.
+
   The replicas compose (`cluster_refines`, `Refine/Cluster.lean`). A cluster
-  is a replica for each of the model's and a network of the sends so far.
-  A message stays on the network once delivered, so it may be delivered
-  again or never. A run starts from fresh replicas and an empty network.
-  Each step has a replica take a protocol message addressed to it, a
-  client's request or a timer, and its sends join the network. Every such
-  run is matched by a reachable state of `Vrr`. So the model's Agreement
-  (S1) holds of the code (`cluster_agreement`): the commands of any two
-  replicas' committed entries are one a prefix of the other's. A step that
-  crashes is left out; restarts from the disk are not yet proved.
+  is a configuration, a replica and a disk for each of the model's
+  replicas, and a network of the sends so far. A message stays on the
+  network once delivered, so it may be delivered again or never. A run
+  starts from fresh replicas, empty disks and an empty network. Each step
+  is one of:
+  - a replica takes a protocol message addressed to it, a client's request
+    or a timer; its write reaches its disk and its sends join the network;
+  - a replica takes such an event, crashes after any number of its
+    effects, and restarts from its disk;
+  - a replica crashes between events, or as a step raises, and restarts
+    from its disk.
+
+  Every such run is matched by a reachable state of `Vrr`. So the model's
+  Agreement (S1) holds of the code (`cluster_agreement`): the commands of
+  any two replicas' committed entries are one a prefix of the other's.
+
+  What the clients see (`cluster_replies`): in every run there is one
+  sequence of commands, of which every replica's committed commands are a
+  prefix, and every REPLY a client has received carries the result of its
+  request at its place in that sequence. That is the result the state
+  machine returns for the request after executing, from its initial state,
+  every command before it. This covers REPLYs sent when a request commits
+  and REPLYs re-sent from the client table for a duplicate request.
+
+  The model's other safety properties hold of the code in the same way
+  (`Refine/Safety.lean`). They are stated in terms of what each replica
+  shows in its fields: its view, status, last normal view, the commands in
+  its log, and its commit-number.
+  - S2 Survival (`cluster_survival`): what a replica committed while last
+    normal in some view is in the log of every replica normal in a later
+    view.
+  - S3 Quorum (`cluster_quorum`): what a replica has committed is in the
+    logs of `f + 1` different replicas.
+  - S4 One history per view (`cluster_one_history`): any two START-VIEWs on
+    the network for a view carry the same commands and commit-number, and
+    any two PREPAREs for a view and op-number carry the same command.
+  - I2, I6 and duplicate-free logs (`cluster_well_formed`): the
+    commit-number is within the log; the last normal view is at most the
+    view, and equals it while the replica is normal; no command is in the
+    log twice.
+  - M1 and M2 (`cluster_monotone`): no step of a run, crashes and restarts
+    included, lowers a replica's view or commit-number, and a replica's
+    committed commands only grow.
 - **Checked against the model** (the other law files). Real `VsrServer`
   replicas run under `Vsr.Laws.RefinedServer`, which checks after every
   callback that what the replica did is a sequence of steps of `Vrr`. Lynx

@@ -68,17 +68,39 @@ def freshFields : List (Term × Term) :=
     (.atom "start_view_changes", .nil), (.atom "status", .atom "uninitialized"),
     (.atom "view_number", .integer 0), (.atom "module", .atom "Elixir.Vsr.LawKv")]
 
+/-- The struct `new/3` returns, configured as `node` of a group `R` of `n`. -/
+def newMap (node R n : Term) : List (Term × Term) :=
+  Term.mapPut (.atom "status") (.atom "normal") (Term.mapPut (.atom "cluster_size") n
+    (Term.mapPut (.atom "replicas") R (Term.mapPut (.atom "node_id") node freshFields)))
+
+/-- `newMap` with the state machine put in, as `VsrServer.init/1` puts it in
+before it restores the replica. -/
+def bootMap (node R n : Term) : List (Term × Term) := Term.mapPut (.atom "inner") kv0 (newMap node R n)
+
+/-- What `fresh/3` returns: `bootMap` with an empty log. -/
+def freshMap (node R n : Term) : List (Term × Term) := Term.mapPut (.atom "log") .nil (bootMap node R n)
+
+/-- The keys `bootMap` sets over `freshFields`. -/
+def bootKeys : List String := ["inner", "status", "cluster_size", "replicas", "node_id"]
+
+theorem bootMap_bound {node R n : Term} {k : String} {x : Term} (h : Bound k (.map freshFields) x)
+    (ne : k ∉ bootKeys) : Bound k (.map (bootMap node R n)) x := by
+  simp only [bootKeys, List.mem_cons, List.not_mem_nil, or_false, not_or] at ne
+  simp only [bootMap, newMap]
+  exact ((((h.put (Ne.symm ne.2.2.2.2)).put (Ne.symm ne.2.2.2.1)).put (Ne.symm ne.2.2.1)).put
+    (Ne.symm ne.2.1)).put (Ne.symm ne.1)
+
+theorem freshMap_bound {node R n : Term} {k : String} {x : Term} (h : Bound k (.map freshFields) x)
+    (ne : k ∉ "log" :: bootKeys) : Bound k (.map (freshMap node R n)) x := by
+  simp only [List.mem_cons, not_or] at ne
+  exact (bootMap_bound h ne.2).put (Ne.symm ne.1)
+
 open Elixir.Vsr.Replica in
-/-- What `fresh/3` returns: the new replica, configured, with an empty log. -/
-theorem fresh_shape (depth : Nat) {node reps size r : Term}
-    (fresh : Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» (disp (depth + 2)) node reps size = .ok r) :
+/-- What `new/3` returns: the struct of `Vsr.LawKv`, configured. -/
+theorem new_shape (depth : Nat) {node reps size r : Term}
+    (new₀ : «new/3» (disp (depth + 2)) (.atom "Elixir.Vsr.LawKv") (.tuple #[node, reps, size]) .nil = .ok r) :
     ∃ R M n, Term.getMapKeys [.atom "__struct__", .atom "map"] R = [.atom "Elixir.MapSet", .map M] ∧
-      r = .map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-        (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-          (Term.mapPut (.atom "node_id") node freshFields))))) := by
-  unfold Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» at fresh
-  obtain ⟨r₁, new₀, restored⟩ := bind_ok fresh
-  clear fresh
+      r = .map (newMap node R n) := by
   unfold «new/3» at new₀
   simp only [Except.pure_eq_ok, Except.ok_bind] at new₀
   obtain ⟨r₂, c₀, new⟩ := bind_ok new₀
@@ -108,9 +130,8 @@ theorem fresh_shape (depth : Nat) {node reps size r : Term}
   simp only [Except.pure_eq_ok, Except.ok_bind] at new'
   unfold Elixir.Kernel.«struct/3» at new'
   simp only [disp, Dispatcher.ofTable, Dispatcher.step] at new'
-  have struct : Bound "__struct__" (.map (Term.mapPut (.atom "status") (.atom "normal")
-      (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-        (Term.mapPut (.atom "node_id") node freshFields))))) (.atom "Elixir.Vsr.Replica") := by
+  have struct : Bound "__struct__" (.map (newMap node R n)) (.atom "Elixir.Vsr.Replica") := by
+    simp only [newMap]
     repeat (refine Bound.put ?_ (by decide))
     rfl
   split at new'
@@ -120,46 +141,85 @@ theorem fresh_shape (depth : Nat) {node reps size r : Term}
     subst ha
     simp only [Erlang.erlang.«is_atom/1», Except.guard_ok, Term.true] at new'
     cases new'
-    unfold «restore/3» at restored
-    simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true] at restored
-    exact ⟨R, M, n, shape, update_ok restored⟩
+    exact ⟨R, M, n, shape, rfl⟩
   · rename_i h
     exact absurd struct (h _)
+
+open Elixir.Vsr.Replica in
+/-- What `reboot/5` restores: the new replica, configured, with the state
+machine put in. -/
+theorem boot_shape (depth : Nat) {node reps size l D r : Term}
+    (rebooted : Elixir.Vsr.Laws.ReplicaProperties.«reboot/5» (disp (depth + 2)) node reps size l D = .ok r) :
+    ∃ R M n, Term.getMapKeys [.atom "__struct__", .atom "map"] R = [.atom "Elixir.MapSet", .map M] ∧
+      ∀ l' D', Elixir.Vsr.Laws.ReplicaProperties.«reboot/5» (disp (depth + 2)) node reps size l' D' =
+        «restore/3» (disp (depth + 2)) (.map (bootMap node R n)) l' D' := by
+  have h := rebooted
+  unfold Elixir.Vsr.Laws.ReplicaProperties.«reboot/5» at h
+  obtain ⟨N, new₀, rest⟩ := bind_ok h
+  obtain ⟨R, M, n, shape, rfl⟩ := new_shape depth new₀
+  obtain ⟨N', put, -⟩ := bind_ok rest
+  have put' := put
+  unfold «put_inner/2» at put'
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true] at put'
+  obtain rfl := update_ok put'
+  refine ⟨R, M, n, shape, fun l' D' => ?_⟩
+  unfold Elixir.Vsr.Laws.ReplicaProperties.«reboot/5»
+  simp only [new₀, put, Except.ok_bind]
+  rfl
+
+open Elixir.Vsr.Replica in
+/-- What `fresh/3` returns: the new replica, configured, with the state
+machine and an empty log. -/
+theorem fresh_shape (depth : Nat) {node reps size r : Term}
+    (fresh : Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» (disp (depth + 2)) node reps size = .ok r) :
+    ∃ R M n, Term.getMapKeys [.atom "__struct__", .atom "map"] R = [.atom "Elixir.MapSet", .map M] ∧
+      r = .map (freshMap node R n) := by
+  unfold Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» at fresh
+  obtain ⟨R, M, n, shape, eq⟩ := boot_shape depth fresh
+  have restored := fresh
+  rw [eq] at restored
+  unfold «restore/3» at restored
+  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true] at restored
+  exact ⟨R, M, n, shape, update_ok restored⟩
+
+/-- The durable fields of `ps` are as a replica begins, and its log is empty. -/
+def InitialProc (ps : Vrr.ProcState Term) : Prop :=
+  ps.viewNum = 0 ∧ ps.status = .normal ∧ ps.log = [] ∧ ps.commitNum = 0 ∧ ps.lastNormalView = 0 ∧
+    ps.dvcSent = false
+
+theorem InitialProc.of_init {s : Vrr.Sys c Term} (init : Vrr.Init s) (p : Vrr.Replica c) :
+    InitialProc (s.procs p) := by
+  rw [init.2]; simp [InitialProc, Vrr.initProc]
 
 /-- A replica as a server first starts it (`VsrServer.init/1`, with an empty
 disk) holds of the model's initial state, if it names the others as the
 model does. -/
 theorem fresh_holds (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.Sys c Term}
-    {node reps size r : Term} (init : Vrr.Init s)
+    {node reps size r : Term} (initial : InitialProc (s.procs p))
     (fresh : Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» (disp (depth + 2)) node reps size = .ok r)
     (named : Named (disp (depth + 2)) ids p r) : Holds (disp (depth + 2)) ids p r s := by
   obtain ⟨R, M, n, shape, rfl⟩ := fresh_shape depth fresh
-  have procs : s.procs p = Vrr.initProc := by rw [init.2]
-  have key : ∀ (k : String) (x : Term), Bound k (.map freshFields) x →
-      k ≠ "log" ∧ k ≠ "status" ∧ k ≠ "cluster_size" ∧ k ≠ "replicas" ∧ k ≠ "node_id" →
-      Bound k (.map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-        (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-          (Term.mapPut (.atom "node_id") node freshFields)))))) x :=
-    fun k x h ne => ((((h.put ne.2.2.2.2.symm).put ne.2.2.2.1.symm).put ne.2.2.1.symm).put ne.2.1.symm).put ne.1.symm
-  have log : Bound "log" (.map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-      (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-        (Term.mapPut (.atom "node_id") node freshFields)))))) (Term.list []) := Bound.put_same
-  have status : Bound "status" (.map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-      (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-        (Term.mapPut (.atom "node_id") node freshFields)))))) (statusTerm .normal) :=
-    Bound.put_same.put (by decide)
-  have replicas : Bound "replicas" (.map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-      (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-        (Term.mapPut (.atom "node_id") node freshFields)))))) R :=
-    ((Bound.put_same.put (by decide)).put (by decide)).put (by decide)
+  obtain ⟨hv, hs, hl, hc, hn, hd⟩ := initial
+  have key : ∀ (k : String) (x : Term), Bound k (.map freshFields) x → k ∉ "log" :: bootKeys →
+      Bound k (.map (freshMap node R n)) x := fun _ _ h ne => freshMap_bound h ne
+  have log : Bound "log" (.map (freshMap node R n)) (Term.list []) := by
+    simp only [freshMap]; exact Bound.put_same
+  have status : Bound "status" (.map (freshMap node R n)) (statusTerm .normal) := by
+    simp only [freshMap, bootMap, newMap]; exact (Bound.put_same.put (by decide)).put (by decide)
+  have replicas : Bound "replicas" (.map (freshMap node R n)) R := by
+    simp only [freshMap, bootMap, newMap]
+    exact (((Bound.put_same.put (by decide)).put (by decide)).put (by decide)).put (by decide)
   have size := named.size
-  have abs : Abs (.map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-      (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-        (Term.mapPut (.atom "node_id") node freshFields)))))) (s.procs p) := by
-    rw [procs]
-    exact ⟨key _ _ rfl (by decide), status, by simp [Vrr.initProc], ⟨[], log, trivial⟩, key _ _ rfl (by decide),
-      fun h => by simp [Vrr.initProc] at h, fun h => by simp [Vrr.initProc] at h, key _ _ rfl (by decide),
-      ⟨[], [], key _ _ rfl (by decide), log, by simp [TableOk, Term.mapLookup]⟩⟩
+  have abs : Abs (.map (freshMap node R n)) (s.procs p) := by
+    refine ⟨?_, by rw [hs]; exact status, by simp [hs], ⟨[], log, by rw [hl]; trivial⟩, ?_, ?_, ?_, ?_,
+      ⟨[], [], key _ _ rfl (by decide), log, by simp [TableOk, Term.mapLookup]⟩,
+      ⟨[], kv0, key _ _ rfl (by decide), ?_, by simp [Vrr.committed, hl]; exact .nil kv0, by simp⟩⟩
+    · rw [hv]; exact key _ _ rfl (by decide)
+    · rw [hc]; exact key _ _ rfl (by decide)
+    · rw [hn]; exact key _ _ rfl (by decide)
+    · rw [hd]; exact key _ _ rfl (by decide)
+    · rw [hl]; exact key _ _ rfl (by decide)
+    · simp only [freshMap, bootMap]; exact Bound.put_same.put (by decide)
   refine ⟨abs, Mem.empty s (key _ _ rfl (by decide)) (key _ _ rfl (by decide)) (key _ _ rfl (by decide)), named,
     ⟨[], 0, key _ _ rfl (by decide), log, key _ _ rfl (by decide), key _ _ rfl (by decide), ⟨[], key _ _ rfl (by decide)⟩,
       key _ _ rfl (by decide), ⟨c.n, size, by have := c.n_pos; omega⟩, ⟨[], key _ _ rfl (by decide)⟩,
@@ -227,7 +287,7 @@ open Elixir.Vsr.Replica in
 /-- `fresh/3` returns, or raises without running out of depth. -/
 theorem fresh_total (depth : Nat) {node reps size : Term} (list : Erlang.erlang.«is_list/1» reps = .ok Term.true) :
     Returns (fun _ => True) (Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» (disp (depth + 2)) node reps size) := by
-  unfold Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» «new/3»
+  unfold Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» Elixir.Vsr.Laws.ReplicaProperties.«reboot/5» «new/3»
   simp only [Except.pure_eq_ok, Except.ok_bind]
   refine Returns.bind (Q := fun _ => True) ?_ fun _ _ => ?_
   · refine Returns.bind (Q := fun v => ∃ E, v = .map E ∧ Bound "__struct__" v (.atom "Elixir.Vsr.Replica"))
@@ -255,24 +315,21 @@ theorem fresh_total (depth : Nat) {node reps size : Term} (list : Erlang.erlang.
     · rename_i h
       exact absurd struct (h _)
   · rename_i r₁ _
-    unfold «restore/3»
-    simp only []
     cases r₁ with
     | map E =>
+      unfold «put_inner/2» «restore/3»
+      simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
+      refine update_then ?_
       simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
       exact update_returns trivial
-    | _ => simp [Erlang.erlang.«is_map/1», Term.false, Returns_error]
+    | _ => simp [«put_inner/2», Erlang.erlang.«is_map/1», Term.false, Returns_error]
 
 /-- A replica `fresh/3` returns has consistent counters. -/
 theorem fresh_final (depth : Nat) {node reps size r : Term}
     (fresh : Elixir.Vsr.Laws.ReplicaProperties.«fresh/3» (disp (depth + 2)) node reps size = .ok r) : Final r := by
   obtain ⟨R, M, n, -, rfl⟩ := fresh_shape depth fresh
-  have key : ∀ (k : String) (x : Term), Bound k (.map freshFields) x →
-      k ≠ "log" ∧ k ≠ "status" ∧ k ≠ "cluster_size" ∧ k ≠ "replicas" ∧ k ≠ "node_id" →
-      Bound k (.map (Term.mapPut (.atom "log") .nil (Term.mapPut (.atom "status") (.atom "normal")
-        (Term.mapPut (.atom "cluster_size") n (Term.mapPut (.atom "replicas") R
-          (Term.mapPut (.atom "node_id") node freshFields)))))) x :=
-    fun k x h ne => ((((h.put ne.2.2.2.2.symm).put ne.2.2.2.1.symm).put ne.2.2.1.symm).put ne.2.1.symm).put ne.1.symm
+  have key : ∀ (k : String) (x : Term), Bound k (.map freshFields) x → k ∉ "log" :: bootKeys →
+      Bound k (.map (freshMap node R n)) x := fun _ _ h ne => freshMap_bound h ne
   exact ⟨key _ _ rfl (by decide), ⟨[], .integer 0, Bound.put_same, key _ _ rfl (by decide), key _ _ rfl (by decide),
     by simp [Erlang.erlang.«=</2», Term.true]⟩, ⟨[], key _ _ rfl (by decide)⟩⟩
 

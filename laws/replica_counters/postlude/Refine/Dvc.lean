@@ -99,7 +99,7 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
     (base : Base (.map E) L L.length (.integer (s'.procs p).commitNum))
     (vc : (s'.procs p).status = .viewChange) (pr : Vrr.primary c (s'.procs p).viewNum = p)
     (own : ∀ log lnv k, .doViewChange (s'.procs p).viewNum log lnv k p.val ∈ s'.msgs →
-      (s'.procs p).commitNum ≤ k) :
+      (s'.procs p).commitNum ≤ k) (reach : Vrr.Reachable s') :
     Returns (Post ids p r₀ s) («maybe_start_view/1» (disp (depth + 2)) (.map E)) := by
   obtain ⟨steps, abs, mem, fixed₀, X₀, effects₀, sends₀⟩ := post
   obtain ⟨D, dvcs, held⟩ := mem.dvcs
@@ -226,21 +226,6 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
     simp only [v₂, startedMap]
     repeat (refine Bound.put ?_ (by decide))
     exact tb
-  refine Returns.bind (Returns.and (rebuild_keeps (depth + 2) base₂ (by omega))
-    (rebuild_table (depth + 2) base₂ tb₂ (TableOk.shape okT) (LogAbs.keyed atb.entries)))
-    fun v₃ ⟨⟨base₃, keeps₃⟩, T₃, tb₃, ok₃⟩ => ?_
-  have quiet₃ : Quiet installKeys v₁ v₃ :=
-    quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
-  refine Returns.bind (Returns.and (apply_committed_max depth base₃ K) (apply_committed2_table depth base₃ tb₃ ok₃ K))
-    fun v₄ ⟨⟨base₄, quiet₄⟩, T₄, tb₄, ok₄⟩ => ?_
-  have maxK : max (ps.commitNum : Int) (K : Int) = (K : Int) := Int.max_eq_right (Int.ofNat_le.mpr C_le)
-  rw [maxK] at base₄
-  have quiet : Quiet installKeys v₁ v₄ :=
-    quiet₃.trans (quiet₄.mono fun key h => by
-      simp only [committedKeys, installKeys, List.mem_cons, List.not_mem_nil, or_false] at h ⊢
-      rcases h with h | h | h | h <;> simp [h])
-  have keep : ∀ key x, key ∉ "effects" :: installKeys → Bound key v₁ x → Bound key v₄ x :=
-    fun key x hk h => quiet.1 key hk x h
   let ps₁ : Vrr.ProcState Term :=
     { ps with
       status := .normal
@@ -257,12 +242,59 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
           simp only [rank, RankLE] at this
           omega, rfl, rfl⟩
   have same : s₁.procs p = ps₁ := by simp [s₁, Vrr.update]
+  -- The new log keeps the committed prefix (M2), and the commit-number is within it.
+  obtain ⟨VL, inv⟩ := Vrr.reachable_inv reach
+  have logC : ps.commitNum ≤ ps.log.length := inv.commit_le p
+  have K_le : K ≤ cmds.length := by
+    obtain ⟨VL₁, inv₁⟩ := Vrr.reachable_inv (.step reach ⟨p, .inl step⟩)
+    obtain ⟨-, -, -, le, -⟩ := inv₁.msg_inv M (by simp [s₁])
+    exact le
+  have pre₁ : Vrr.committed ps <+: cmds.take K := by
+    have := (Vrr.monotone reach ⟨p, .inl step⟩ p).2.2; rwa [same] at this
+  have keptC : cmds.take ps.commitNum = Vrr.committed ps := by
+    have lenC : (Vrr.committed ps).length = ps.commitNum := by
+      simp only [Vrr.committed, List.length_take]; exact Nat.min_eq_left logC
+    have h := List.prefix_iff_eq_take.mp pre₁
+    rw [lenC, List.take_take] at h
+    rw [h, Nat.min_eq_left C_le]
+  have exec₂ : ExecOk v₂ (cmds.take ps.commitNum) := by
+    rw [keptC]
+    simp only [v₂, startedMap]
+    iterate 7 refine ExecOk.put ?_
+    exact abs.exec
+  refine Returns.bind (Returns.and (rebuild_keeps (depth + 2) base₂ (by omega))
+    (rebuild_table (depth + 2) base₂ tb₂ (TableOk.shape okT) (LogAbs.keyed atb.entries)))
+    fun v₃ ⟨⟨base₃, keeps₃⟩, T₃, tb₃, ok₃, from₃⟩ => ?_
+  have exec₃ : ExecOk v₃ (cmds.take ps.commitNum) :=
+    exec₂.transfer (fun I h => keeps₃ _ (by decide) _ h) tb₂ tb₃ from₃
+  have quiet₃ : Quiet installKeys v₁ v₃ :=
+    quiet₂.trans ((Quiet.of_keeps keeps₃ (by decide)).mono (by simp [installKeys]))
+  let R : Term → Term → Prop := fun client m => Answers client m (Vrr.committed ps₁)
+  refine Returns.bind (apply_committed2_exec depth base₃ atb.entries tb₃ ok₃ exec₃ K (by omega))
+    fun v₄ ⟨base₄, quiet₄, ⟨T₄, tb₄, ok₄⟩, exec₄⟩ => ?_
+  have maxK : max (ps.commitNum : Int) (K : Int) = (K : Int) := Int.max_eq_right (Int.ofNat_le.mpr C_le)
+  have maxK' : max ps.commitNum K = K := Nat.max_eq_right C_le
+  simp only [maxK, maxK'] at base₄ quiet₄ exec₄
+  replace quiet₄ : Loud R committedKeys v₃ v₄ := quiet₄
+  replace exec₄ : ExecOk v₄ (Vrr.committed ps₁) := exec₄
+  have quiet : Loud R installKeys v₁ v₄ :=
+    (quiet₃.loud R).trans (quiet₄.mono fun key h => by
+      simp only [committedKeys, installKeys, List.mem_cons, List.not_mem_nil, or_false] at h ⊢
+      rcases h with h | h | h <;> simp [h])
+  have keep : ∀ key x, key ∉ "effects" :: installKeys → Bound key v₁ x → Bound key v₄ x :=
+    fun key x hk h => quiet.1 key hk x h
   have view₁ : Bound "view_number" v₁ (.integer w) := by
     simp only [v₁, startedMap]; iterate 5 refine Bound.put ?_ (by decide)
     exact abs.view
   have status₁ : Bound "status" v₁ (statusTerm .normal) := by
     simp only [v₁, startedMap, statusTerm]; iterate 3 refine Bound.put ?_ (by decide)
     exact Bound.put_same
+  have lnv₁ : Bound "last_normal_view" v₁ (.integer w) := by
+    simp only [v₁, startedMap]; iterate 2 refine Bound.put ?_ (by decide)
+    exact Bound.put_same
+  have dvc₁ : Bound "do_view_change_sent" v₁ (boolTerm ps.dvcSent) := by
+    simp only [v₁, startedMap]; iterate 5 refine Bound.put ?_ (by decide)
+    exact abs.dvc
   have effects₁ : Bound "effects" v₁ (Term.list X₀) := by
     simp only [v₁, startedMap]; iterate 5 refine Bound.put ?_ (by decide)
     exact effects₀
@@ -272,8 +304,9 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
     exact named
   have abs₄ : Abs v₄ ps₁ :=
     ⟨keep _ _ (by simp [installKeys]) view₁, keep _ _ (by simp [installKeys]) status₁, by simp [ps₁],
-      ⟨Lb, base₄.log, atb.entries⟩, base₄.commit, fun h => by simp [ps₁] at h, fun h => by simp [ps₁] at h,
-      op_bound base₄.op atb.entries rfl, ⟨T₄, _, tb₄, base₄.log, ok₄⟩⟩
+      ⟨Lb, base₄.log, atb.entries⟩, base₄.commit, keep _ _ (by simp [installKeys]) lnv₁,
+      keep _ _ (by simp [installKeys]) dvc₁,
+      op_bound base₄.op atb.entries rfl, ⟨T₄, _, tb₄, base₄.log, ok₄⟩, exec₄⟩
   have named₄ : Named (disp (depth + 2)) ids p v₄ := named₁.keep quiet.1 (by simp [installKeys])
     (by simp [installKeys]) (by simp [installKeys])
   obtain ⟨-, ⟨O, oks, acked⟩, -⟩ := mem
@@ -291,9 +324,9 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
     repeat (refine Fixed.put _ ?_)
     exact fixed₀
   have post₄ : PostAt ids p r₀ s s₁ v₄ :=
-    ⟨Steps.snoc steps step, by rw [same]; exact abs₄, mem₄, fixed₁.keep quiet.1 (by simp [installKeys, fixedKeys]),
+    ⟨Steps.snoc steps step, by rw [same]; exact abs₄, mem₄, ((Fixed.replace Lb fixed₁.1).keep keeps₃).keep quiet₄.1,
       _, effects₄,
-      (sends₀.mono fun _ h => List.mem_append_left _ h).quiet quietX⟩
+      by rw [same]; exact (sends₀.mono (fun _ h => List.mem_append_left _ h) pre₁).loud quietX⟩
   obtain ⟨E₄, rfl⟩ := base₄.map
   simp only [abs₄.view, base₄.log, base₄.op, base₄.commit, Except.pure_eq_ok, Except.ok_bind]
   refine Returns.bind (Returns.and (broadcast_post (depth + 2) post₄ base₄ (M := M) (fun to => ?_) (by simp [s₁]))
@@ -302,7 +335,7 @@ theorem maybe_start_view_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : 
       simp [Bound, Term.getMapKeys_map, Term.mapLookup, ps₁, hlb, w]
   refine Returns.bind (reset_timer_post post₅ (named₄.keep keeps₅ (by simp [emitKeys]) (by simp [emitKeys])
     (by simp [emitKeys]))) fun v₆ post₆ => ?_
-  exact (emit_other post₆ fun to m h => by simp at h).mono fun _ h => h.post
+  exact (emit_other post₆ ⟨fun _ _ h => by simp at h, fun _ _ h => by simp at h, fun _ _ h => by simp at h⟩).mono fun _ h => h.post
 
 /-- What the new primary's own DO-VIEW-CHANGE says, an invariant of the model:
 in view change, the replica's commit-number is at most that of any
@@ -328,7 +361,7 @@ theorem dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
     (event : MsgAbs ids (ids p) e (.doViewChange w cmds lnv k q.val))
     (named : Named (disp (depth + 2)) ids p r) (base : Base r L L.length C) (abs : Abs r (s.procs p))
     (mem : Mem ids p r s) (effects : Bound "effects" r .nil) (sent : .doViewChange w cmds lnv k q.val ∈ s.msgs)
-    (own : ∀ s', Steps p s s' → OwnDvc p s') :
+    (own : ∀ s', Steps p s s' → OwnDvc p s') (reachable : ∀ s', Steps p s s' → Vrr.Reachable s') :
     Returns (Post ids p r s) («do_view_change_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨Le, q', hq', at_⟩ := MsgAbs.dvc event
   rw [show q' = q from Fin.ext hq'] at at_
@@ -418,7 +451,7 @@ theorem dvc_post (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Replica
     have hC : C' = .integer (s'.procs p).commitNum := bound_unique base'.commit abs'.commit
     subst hC
     exact maybe_start_view_post depth (post'.put_dvcs held') (named'.put _) (base'.put_dvcs D') vc pr.symm
-      fun log lnv k h => own s' steps' vc log lnv k h
+      (fun log lnv k h => own s' steps' vc log lnv k h) (reachable s' steps')
   unfold Elixir.Map.«put_new/3»
   simp only [Term.getMapKeys_single]
   cases found : Term.mapLookup D (ids q) with
@@ -453,10 +486,12 @@ theorem dvc_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p q : Vrr.Repl
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
     ∀ s : Vrr.Sys c Term, Vrr.Reachable s → Abs r (s.procs p) → Mem ids p r s →
       .doViewChange w cmds lnv k q.val ∈ s.msgs →
-      ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs ∧ Fixed r r' ∧ Bound "effects" r' .nil :=
-  fun s reach abs mem sent => refines_at (by
+      ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧
+        Bound "effects" r' .nil ∧ DiskStep r r' effs :=
+  fun s reach abs mem sent => refines_at abs (by
     rw [route_dvc depth event]
-    exact dvc_post depth event named base abs mem effects sent fun s' steps => own s' (steps.reachable reach))
+    exact dvc_post depth event named base abs mem effects sent (fun s' steps => own s' (steps.reachable reach))
+      fun s' steps => steps.reachable reach)
     stepped
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

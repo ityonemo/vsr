@@ -14,29 +14,6 @@ namespace Elixir.Vsr.Laws.ReplicaCountersTest.Refine
 
 variable {c : Vrr.Config} {r₀ : Term}
 
-theorem mem_mapPut {k v : Term} : ∀ {O : List (Term × Term)} {kv : Term × Term},
-    kv ∈ Term.mapPut k v O → kv ∈ O ∨ (kv.2 = v ∧ Term.compareExact (Term.fuel k kv.1) k kv.1 = .eq ∧
-      (kv.1 = k ∨ ∃ e ∈ O, e.1 = kv.1))
-  | [], kv, h => by
-    simp only [Term.mapPut, List.mem_singleton] at h
-    subst h; exact .inr ⟨rfl, Term.compareExact_self _, .inl rfl⟩
-  | e :: O, kv, h => by
-    by_cases hit : Term.compareExact (Term.fuel k e.1) k e.1 = .eq
-    · rw [Term.mapPut_cons_same hit] at h
-      rcases List.mem_cons.mp h with rfl | h
-      · exact .inr ⟨rfl, hit, .inr ⟨e, List.mem_cons_self, rfl⟩⟩
-      · exact .inl (List.mem_cons_of_mem _ h)
-    · rw [Term.mapPut_cons_other hit] at h
-      rcases List.mem_cons.mp h with rfl | h
-      · exact .inl List.mem_cons_self
-      · rcases mem_mapPut h with h | h
-        · exact .inl (List.mem_cons_of_mem _ h)
-        · obtain ⟨h1, h2, h3⟩ := h
-          refine .inr ⟨h1, h2, ?_⟩
-          rcases h3 with h3 | ⟨e', he', h3⟩
-          · exact .inl h3
-          · exact .inr ⟨e', List.mem_cons_of_mem _ he', h3⟩
-
 theorem ids_of_exact {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {r : Term}
     (named : Named d ids p r) {q q' : Vrr.Replica c}
     (same : Term.compareExact (Term.fuel (ids q) (ids q')) (ids q) (ids q') = .eq) : q = q' := by
@@ -139,12 +116,16 @@ theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : V
       rcases quorum with h | h
       · omega
       · exact h
-    unfold «apply_committed_operations/2»
     obtain ⟨T, Lt, tb, lb, okT⟩ := abs.table
     rw [list_inj (bound_unique lb base.log)] at okT
-    refine Returns.bind (Returns.and (apply_committed_any depth base K (by omega))
-      (apply_committed_table depth base tb okT K _)) fun v₁ ⟨⟨base₁, quiet₁⟩, T₁, tb₁, ok₁⟩ => ?_
     let ps₁ : Vrr.ProcState Term := { s'.procs p with commitNum := K }
+    have hmax : max (s'.procs p).commitNum K = K := by omega
+    have hmax' : max ((s'.procs p).commitNum : Int) (K : Int) = K := by omega
+    refine Returns.bind (apply_committed2_exec depth base logAbs tb okT abs.exec K (by omega))
+      fun v₁ ⟨base₁, quiet₁, ⟨T₁, tb₁, ok₁⟩, exec₁⟩ => ?_
+    simp only [hmax, hmax'] at base₁ quiet₁ exec₁
+    replace quiet₁ : Loud (fun client m => Answers client m (Vrr.committed ps₁)) committedKeys (.map E) v₁ :=
+      quiet₁
     let s₁ : Vrr.Sys c Term := ⟨Vrr.update s'.procs p ps₁, s'.msgs⟩
     have step₁ : Vrr.Step p s' s₁ :=
       Or.inr <| Or.inr <| Or.inl ⟨normal, primary, K, more, by omega, quorum, rfl, rfl⟩
@@ -158,14 +139,16 @@ theorem commit_prepared_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : V
       fun key x hk h => quiet₁.1 key hk x h
     have abs₁ : Abs v₁ ps₁ :=
       ⟨keep _ _ (by simp [committedKeys]) abs.view, keep _ _ (by simp [committedKeys]) abs.status, abs.live,
-        ⟨L, base₁.log, logAbs⟩, base₁.commit, fun h => by simp [ps₁, normal] at h,
-        fun h => by simp [ps₁, normal] at h, op_bound base₁.op logAbs rfl, ⟨T₁, _, tb₁, base₁.log, ok₁⟩⟩
+        ⟨L, base₁.log, logAbs⟩, base₁.commit, keep _ _ (by simp [committedKeys]) abs.lnv,
+        keep _ _ (by simp [committedKeys]) abs.dvc, op_bound base₁.op logAbs rfl, ⟨T₁, _, tb₁, base₁.log, ok₁⟩,
+        exec₁⟩
     have named₁ : Named (disp (depth + 2)) ids p v₁ := named.keep quiet₁.1
     have mem₁ : Mem ids p v₁ s₂ := (mem.keep quiet₁.1).mono (by rw [same₂]) fun _ h => List.mem_append_left _ h
     obtain ⟨X, effects₁, quietX⟩ := quiet₁.2 _ effects₀
     have post₂ : PostAt ids p r₀ s s₂ v₁ :=
       ⟨Steps.snoc (Steps.snoc steps step₁) step₂, by rw [same₂]; exact abs₁, mem₁, fixed₀.keep quiet₁.1, _, effects₁,
-        (sends₀.mono fun _ h => List.mem_append_left _ h).quiet quietX⟩
+        by rw [same₂]; exact (sends₀.mono (fun _ h => List.mem_append_left _ h)
+          (take_prefix (s'.procs p).log (show (s'.procs p).commitNum ≤ K by omega))).loud quietX⟩
     obtain ⟨E₁, rfl⟩ := base₁.map
     simp only [abs₁.view, Except.pure_eq_ok, Except.ok_bind]
     refine (broadcast_post (depth + 2) post₂ base₁ (M := .commit (s'.procs p).viewNum K) (fun to => ?_)

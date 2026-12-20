@@ -24,7 +24,7 @@ every modelled message its effects send. -/
 def PostAt (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (r₀ : Term) (s s' : Vrr.Sys c Term) (v : Term) :
     Prop :=
   Steps p s s' ∧ Abs v (s'.procs p) ∧ Mem ids p v s' ∧ Fixed r₀ v ∧
-    ∃ L, Bound "effects" v (Term.list L) ∧ SendsOk ids L s'.msgs
+    ∃ L, Bound "effects" v (Term.list L) ∧ SendsOk ids L s'.msgs (Vrr.committed (s'.procs p))
 
 /-- What a handler leaves: `PostAt` some system. -/
 def Post (ids : Vrr.Replica c → Term) (p : Vrr.Replica c) (r₀ : Term) (s : Vrr.Sys c Term) (v : Term) :
@@ -36,7 +36,7 @@ theorem PostAt.post {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : V
 
 /-- Emitting an effect other than a send. -/
 theorem emit_other {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} {v x : Term}
-    (post : PostAt ids p r₀ s s' v) (notSend : ∀ to m, x ≠ .tuple #[.atom "send", to, m]) :
+    (post : PostAt ids p r₀ s s' v) (notSend : NotSend x) :
     Returns (PostAt ids p r₀ s s') (Elixir.Vsr.Replica.«emit/2» v x) := by
   obtain ⟨steps, abs, mem, fixed, L, effects, ok⟩ := post
   obtain ⟨E, rfl⟩ := abs.map
@@ -70,66 +70,226 @@ theorem reverse_eq (d : Dispatcher) (l : List Term) :
     rw [tail, head, Erlang.lists.«reverse/2_lists»]
     simp
 
+/-- The durable state of a replica in the model state `ps`, as
+`durable_state/1` builds it. -/
+def durableTerm (ps : Vrr.ProcState Term) : Term :=
+  .map [(.atom "view_number", .integer ps.viewNum), (.atom "status", statusTerm ps.status),
+    (.atom "last_normal_view", .integer ps.lastNormalView), (.atom "commit_number", .integer ps.commitNum),
+    (.atom "do_view_change_sent", boolTerm ps.dvcSent)]
+
 open Elixir.Vsr.Replica in
-theorem emit_persist_post {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s s' : Vrr.Sys c Term} {v : Term}
-    (post : PostAt ids p r₀ s s' v) : Returns (PostAt ids p r₀ s s') («emit_persist/1» v) := by
-  obtain ⟨steps, abs, mem, fixed, L, effects, ok⟩ := post
-  obtain ⟨E, rfl⟩ := abs.map
-  unfold «emit_persist/1»
-  dsimp only
-  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  refine Returns.bind (Q := PostAt ids p r₀ s s') ?_ fun v' post' => ?_
-  · rcases update_cases (.atom "log_write") (.atom "nil") E with updated | ⟨e, raised, ne⟩
-    · rw [updated, Returns_ok]
-      exact ⟨steps, abs.put _, mem.put _, fixed.put _, L, effects.put (by decide), ok⟩
-    · rw [raised, Returns_error]; exact ne
-  refine Returns.bind (durable_total _) fun _ _ => ?_
-  refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
-    fun _ => ?_
-  exact emit_other post' fun to m h => by simp at h
+theorem durable_of_abs {v : Term} {ps : Vrr.ProcState Term} (abs : Abs v ps) :
+    «durable_state/1» v = .ok (durableTerm ps) := by
+  unfold «durable_state/1»
+  simp only [abs.view, abs.status, abs.lnv, abs.commit, abs.dvc, Except.pure_eq_ok, Except.ok_bind]
+  rfl
+
+theorem durable_bound {v : Term} {ps : Vrr.ProcState Term} (abs : Abs v ps) :
+    ∀ key ∈ durableKeys, ∀ x, Bound key v x → Bound key (durableTerm ps) x := by
+  intro key hk x h
+  simp only [durableKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
+  rcases hk with rfl | rfl | rfl | rfl | rfl
+  · obtain rfl : x = _ := (List.cons.inj (h.symm.trans abs.view)).1
+    exact bound_iff.mpr (by simp [Term.mapLookup])
+  · obtain rfl : x = _ := (List.cons.inj (h.symm.trans abs.status)).1
+    exact bound_iff.mpr (by simp [Term.mapLookup])
+  · obtain rfl : x = _ := (List.cons.inj (h.symm.trans abs.lnv)).1
+    exact bound_iff.mpr (by simp [Term.mapLookup])
+  · obtain rfl : x = _ := (List.cons.inj (h.symm.trans abs.commit)).1
+    exact bound_iff.mpr (by simp [Term.mapLookup])
+  · obtain rfl : x = _ := (List.cons.inj (h.symm.trans abs.dvc)).1
+    exact bound_iff.mpr (by simp [Term.mapLookup])
+
+theorem eq_cases (a b : Term) :
+    Erlang.erlang.«==/2» a b = .ok Term.true ∨ Erlang.erlang.«==/2» a b = .ok Term.false := by
+  unfold Erlang.erlang.«==/2»; split <;> simp
+
+theorem statusTerm_inj {a b : Vrr.Status} (h : statusTerm a = statusTerm b) : a = b := by
+  cases a <;> cases b <;> simp_all [statusTerm]
+
+theorem boolTerm_inj {a b : Bool} (h : boolTerm a = boolTerm b) : a = b := by
+  cases a <;> cases b <;> simp_all [boolTerm]
+
+/-- Equal durable states, in Erlang's `==`, are of equal model fields. -/
+theorem durable_same {ps ps' : Vrr.ProcState Term}
+    (h : Erlang.erlang.«==/2» (durableTerm ps') (durableTerm ps) = .ok Term.true) :
+    ps'.viewNum = ps.viewNum ∧ ps'.status = ps.status ∧ ps'.lastNormalView = ps.lastNormalView ∧
+      ps'.commitNum = ps.commitNum ∧ ps'.dvcSent = ps.dvcSent := by
+  simp only [Erlang.erlang.«==/2», Term.equal_eq_decide, decide_eq_true_eq] at h
+  split at h
+  case isFalse => simp [Term.true, Term.false] at h
+  rename_i equal
+  have rel := Term.lookup_of_map_compare_eq _ _ equal
+  have view := rel (.atom "view_number")
+  have status := rel (.atom "status")
+  have lnv := rel (.atom "last_normal_view")
+  have commit := rel (.atom "commit_number")
+  have dvc := rel (.atom "do_view_change_sent")
+  simp [Term.mapLookup] at view status lnv commit dvc
+  refine ⟨by exact_mod_cast view, ?_, by exact_mod_cast lnv, by exact_mod_cast commit, ?_⟩
+  · cases h₁ : ps'.status <;> cases h₂ : ps.status <;> simp_all [statusTerm]
+  · cases h₁ : ps'.dvcSent <;> cases h₂ : ps.dvcSent <;> simp_all [boolTerm]
 
 /-- Read a field: it returns or raises. -/
 macro "read_any" : tactic =>
   `(tactic| refine read_total _ _ _
       (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback)) fun _ => ?_)
 
+theorem Disk.apply_quiet (k : Disk) {x : Term} (h : ∀ D W, x ≠ .tuple #[.atom "persist", D, W]) :
+    k.apply x = k := by
+  unfold Disk.apply
+  split
+  · exact absurd rfl (h _ _)
+  · rfl
+
+theorem Disk.write_quiet (k : Disk) :
+    ∀ {X : List Term}, (∀ D W, Term.tuple #[.atom "persist", D, W] ∉ X) → k.write X = k
+  | [], _ => rfl
+  | x :: X, h => by
+    simp only [Disk.write, List.foldl_cons]
+    rw [Disk.apply_quiet k (fun D W eq => h D W (eq ▸ List.mem_cons_self))]
+    exact Disk.write_quiet k (fun D W m => h D W (List.mem_cons_of_mem _ m))
+
+theorem list_eq : ∀ {a b : List Term}, Term.list a = Term.list b → a = b
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, h => by
+    simp only [Term.list, Term.cons.injEq] at h
+    obtain ⟨rfl, h⟩ := h
+    rw [list_eq (a := xs) (b := ys) h]
+  | [], _ :: _, h => by simp [Term.list] at h
+  | _ :: _, [], h => by simp [Term.list] at h
+
+theorem bound_same {k : String} {v x y : Term} (h₁ : Bound k v x) (h₂ : Bound k v y) : x = y :=
+  (List.cons.inj (h₁.symm.trans h₂)).1
+
+/-- Replicas of equal durable fields bind them alike. -/
+theorem durable_transfer {v v' : Term} {ps ps' : Vrr.ProcState Term} (abs : Abs v ps) (abs' : Abs v' ps')
+    (same : ps'.viewNum = ps.viewNum ∧ ps'.status = ps.status ∧ ps'.lastNormalView = ps.lastNormalView ∧
+      ps'.commitNum = ps.commitNum ∧ ps'.dvcSent = ps.dvcSent) :
+    ∀ key ∈ durableKeys, ∀ x, Bound key v' x → Bound key v x := by
+  obtain ⟨h₁, h₂, h₃, h₄, h₅⟩ := same
+  intro key hk x h
+  simp only [durableKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
+  rcases hk with rfl | rfl | rfl | rfl | rfl
+  · obtain rfl := bound_same h abs'.view; rw [h₁]; exact abs.view
+  · obtain rfl := bound_same h abs'.status; rw [h₂]; exact abs.status
+  · obtain rfl := bound_same h abs'.lnv; rw [h₃]; exact abs.lnv
+  · obtain rfl := bound_same h abs'.commit; rw [h₄]; exact abs.commit
+  · obtain rfl := bound_same h abs'.dvc; rw [h₅]; exact abs.dvc
+
+theorem initial_transfer {v v' : Term} {ps' : Vrr.ProcState Term} (abs' : Abs v' ps')
+    (transfer : ∀ key ∈ durableKeys, ∀ x, Bound key v' x → Bound key v x) (init : Initial v) : Initial v' := by
+  have get : ∀ key ∈ durableKeys, ∀ y x, Bound key v y → Bound key v' x → Bound key v' y :=
+    fun key hk y x hy hx => by
+      obtain rfl := bound_same (transfer key hk x hx) hy
+      exact hx
+  exact ⟨get _ (by decide) _ _ init.1 abs'.view, get _ (by decide) _ _ init.2.1 abs'.status,
+    get _ (by decide) _ _ init.2.2.1 abs'.lnv, get _ (by decide) _ _ init.2.2.2.1 abs'.commit,
+    get _ (by decide) _ _ init.2.2.2.2 abs'.dvc⟩
+
 open Elixir.Vsr.Replica in
 /-- A step from the system `s` refines the model when its handler, `route/2`,
 leaves a state of the model reached by steps of `p` that sent every modelled
-message. -/
+message; and its one write keeps the disk holding the replica (§8). -/
 theorem refines_at {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
-    {r e r' effs : Term} {s : Vrr.Sys c Term} (route : Returns (Post ids p r s) («route/2» d e r))
+    {r e r' effs : Term} {s : Vrr.Sys c Term} (abs₀ : Abs r (s.procs p))
+    (route : Returns (Post ids p r s) («route/2» d e r))
     (stepped : «step/2» d r e = .ok (.tuple #[r', effs])) :
-    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs ∧ Fixed r r' ∧ Bound "effects" r' .nil := by
+    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧
+      Bound "effects" r' .nil ∧ DiskStep r r' effs := by
   have returns : Returns (fun out => ∃ r₁ e₁, out = .tuple #[r₁, e₁] ∧
-      ∃ s', Steps p s s' ∧ Abs r₁ (s'.procs p) ∧ Mem ids p r₁ s' ∧ Sent ids e₁ s'.msgs ∧ Fixed r r₁ ∧ Bound "effects" r₁ .nil)
-      («step/2» d r e) := by
+      ∃ s', Steps p s s' ∧ Abs r₁ (s'.procs p) ∧ Mem ids p r₁ s' ∧ Sent ids e₁ s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r₁ ∧
+        Bound "effects" r₁ .nil ∧ DiskStep r r₁ e₁) («step/2» d r e) := by
     unfold «step/2»
     simp only []
     split
-    · refine Returns.bind (durable_total _) fun _ _ => ?_
+    · rename_i matched
+      obtain ⟨R, rfl, -, found⟩ := Term.getMapKeys_eq_cons matched
+      have write₀ : Bound "log_write" (.map R) (.atom "nil") := by
+        unfold Bound
+        rw [Term.getMapKeys_single, found (.atom "log_write", .atom "nil") (by simp)]
+        rfl
       refine Returns.bind route fun v post => ?_
-      refine Returns.bind (durable_total _) fun _ _ => ?_
-      refine Returns.bind (Q := fun _ => True) ?_ fun _ _ => ?_
-      · rw [Except.andAlso_eq]
-        refine Returns.bind (Q := fun _ => True) (by simp [Erlang.erlang.«==/2»]) fun _ _ => ?_
-        split
-        · read_any
-          simp [Erlang.erlang.«==/2»]
-        · simp
-        · simp
-      refine Returns.bind (Q := Post ids p r s) ?_ fun v' post' => ?_
-      · obtain ⟨s', post⟩ := post
-        split
-        · exact (emit_persist_post post).mono fun _ h => h.post
-        · simpa using post.post
-        · simp
-      obtain ⟨s', steps, abs', mem', fixed, L, effects, ok⟩ := post'
+      obtain ⟨s', steps, abs', mem', fixed, L, effects, ok⟩ := post
       obtain ⟨E, rfl⟩ := abs'.map
-      simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound effects, effects,
-        Except.pure_eq_ok, Except.ok_bind, reverse_eq, Returns_ok]
-      exact ⟨_, _, rfl, s', steps, abs'.put _, mem'.put _, ⟨L.reverse, rfl,
-        fun to m h => ok to m (List.mem_reverse.mp h)⟩, fixed.put _, Bound.put_same⟩
+      simp only [effects, Except.pure_eq_ok, Except.ok_bind, reverse_eq, durable_of_abs abs',
+        durable_of_abs abs₀]
+      obtain ⟨Lr, logr, -⟩ := abs₀.log
+      obtain ⟨W, Lv, hw, hl, written⟩ := fixed.2 Lr logr write₀
+      have hw₁ : Bound "log_write" (.map (Term.mapPut (.atom "effects") .nil E)) W := hw.put (by decide)
+      simp only [hw, Except.ok_bind, Erlang.erlang.«is_map/1», Except.guard_ok, Term.true, update_bound effects,
+        update_bound hw₁]
+      have abs₁ := (abs'.put (k := "effects") .nil).put (k := "log_write") (.atom "nil")
+      have mem₁ := (mem'.put (k := "effects") .nil).put (k := "log_write") (.atom "nil")
+      have keys₁ := (fixed.1.put (k := "effects") .nil).put (k := "log_write") (.atom "nil")
+      have eff₁ : Bound "effects" (.map (Term.mapPut (.atom "log_write") (.atom "nil")
+          (Term.mapPut (.atom "effects") .nil E))) .nil := Bound.put_same.put (by decide)
+      have log₁ : Bound "log" (.map (Term.mapPut (.atom "log_write") (.atom "nil")
+          (Term.mapPut (.atom "effects") .nil E))) (Term.list Lv) := (hl.put (by decide)).put (by decide)
+      have quiet : ∀ k : Disk, ∀ j, k.write (L.reverse.take j) = k := fun k j =>
+        Disk.write_quiet k fun D W' h => ok.2.1 D W' (List.mem_reverse.mp (List.mem_of_mem_take h))
+      have quiet' : ∀ k : Disk, k.write L.reverse = k := fun k =>
+        Disk.write_quiet k fun D W' h => ok.2.1 D W' (List.mem_reverse.mp h)
+      have sent : ∀ X : List Term, (∀ x ∈ X, ∀ to m, x ≠ .tuple #[.atom "send", to, m]) →
+          (∀ x ∈ X, ∀ client m, x ≠ .tuple #[.atom "reply", client, m]) →
+          Sent ids (Term.list (X ++ L.reverse)) s'.msgs (Vrr.committed (s'.procs p)) := fun X notSend notReply =>
+        ⟨_, rfl, fun to m h => by
+          rcases List.mem_append.mp h with h | h
+          · exact absurd rfl (notSend _ h to m)
+          · exact ok.1 to m (List.mem_reverse.mp h),
+         fun client m h struct => by
+          rcases List.mem_append.mp h with h | h
+          · exact absurd rfl (notReply _ h client m)
+          · exact ok.2.2 client m (List.mem_reverse.mp h) struct⟩
+      -- The step writes: one persist of the durable state and the log write, first.
+      have persist : Returns (fun out => ∃ r₁ e₁, out = .tuple #[r₁, e₁] ∧
+          ∃ s', Steps p s s' ∧ Abs r₁ (s'.procs p) ∧ Mem ids p r₁ s' ∧ Sent ids e₁ s'.msgs (Vrr.committed (s'.procs p)) ∧
+            FixedKeys (.map R) r₁ ∧ Bound "effects" r₁ .nil ∧ DiskStep (.map R) r₁ e₁)
+          (.ok (.tuple #[.map (Term.mapPut (.atom "log_write") (.atom "nil") (Term.mapPut (.atom "effects") .nil E)),
+            .cons (.tuple #[.atom "persist", durableTerm (s'.procs p), W]) (Term.list L.reverse)])) := by
+        rw [Returns_ok]
+        refine ⟨_, _, rfl, s', steps, abs₁, mem₁, ?_, keys₁, eff₁,
+          .tuple #[.atom "persist", durableTerm (s'.procs p), W] :: L.reverse, rfl, fun k disk => ?_⟩
+        · exact sent [_] (by simp) (by simp)
+        obtain ⟨klog, -⟩ := disk
+        obtain rfl : k.log = Lr := list_eq (bound_same klog logr)
+        have apply : k.apply (.tuple #[.atom "persist", durableTerm (s'.procs p), W]) =
+            ⟨durableTerm (s'.procs p), Lv⟩ := by
+          simp [Disk.apply, written]
+        refine ⟨?_, fun i hi => ?_⟩
+        · simp only [Disk.write, List.foldl_cons, apply]
+          rw [show List.foldl Disk.apply _ L.reverse = Disk.write _ L.reverse from rfl, quiet']
+          exact ⟨log₁, Or.inr ⟨_, rfl, durable_bound abs₁⟩⟩
+        · obtain ⟨j, rfl⟩ : ∃ j, i = j + 1 := ⟨i - 1, by omega⟩
+          simp only [List.take_succ_cons, Disk.write, List.foldl_cons, apply]
+          rw [show List.foldl Disk.apply _ (L.reverse.take j) = Disk.write _ (L.reverse.take j) from rfl,
+            show List.foldl Disk.apply _ L.reverse = Disk.write _ L.reverse from rfl, quiet, quiet']
+      rcases eq_cases (durableTerm (s'.procs p)) (durableTerm (s.procs p)) with same | differ
+      · rw [same]
+        simp only [Term.true, Except.andAlso_true]
+        rcases eq_cases W (.atom "nil") with nil | some
+        · rw [nil]
+          simp only [Term.true, Except.ok_bind, Returns_ok]
+          have hW : W = .atom "nil" := by
+            simpa [Erlang.erlang.«==/2», Term.equal_eq_decide, Term.true, Term.false] using nil
+          subst hW
+          obtain rfl : Lv = Lr := by simpa [writeLog] using written.symm
+          refine ⟨_, _, rfl, s', steps, abs₁, mem₁, by simpa using sent [] (by simp) (by simp), keys₁, eff₁,
+            L.reverse, rfl, fun k disk => ?_⟩
+          obtain ⟨klog, kdur⟩ := disk
+          obtain rfl : k.log = Lv := list_eq (bound_same klog logr)
+          have transfer := durable_transfer abs₀ abs₁ (durable_same same)
+          refine ⟨⟨by rw [quiet']; exact log₁, ?_⟩, fun i _ => by rw [quiet, quiet']⟩
+          rw [quiet']
+          rcases kdur with ⟨hnil, hlog, init⟩ | ⟨D, hD, binds⟩
+          · exact Or.inl ⟨hnil, hlog, initial_transfer abs₁ transfer init⟩
+          · exact Or.inr ⟨D, hD, fun key hk x h => binds key hk x (transfer key hk x h)⟩
+        · rw [some]
+          simp only [Term.false, Except.ok_bind]
+          exact persist
+      · rw [differ]
+        simp only [Term.false, Except.andAlso_false, Except.ok_bind]
+        exact persist
     · simp
   rw [stepped, Returns_ok] at returns
   obtain ⟨r₁, e₁, same, rest⟩ := returns
@@ -144,6 +304,6 @@ theorem refines_of_route {d : Dispatcher} {ids : Vrr.Replica c → Term} {p : Vr
     (route : ∀ s : Vrr.Sys c Term, Abs r (s.procs p) → Mem ids p r s → (∀ M ∈ known, M ∈ s.msgs) →
       Returns (Post ids p r s) («route/2» d e r))
     (stepped : «step/2» d r e = .ok (.tuple #[r', effs])) : Refines ids p known r r' effs :=
-  fun s abs mem known' => refines_at (route s abs mem known') stepped
+  fun s abs mem known' => refines_at abs (route s abs mem known') stepped
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

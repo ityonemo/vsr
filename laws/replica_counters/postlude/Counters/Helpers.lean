@@ -119,23 +119,10 @@ theorem update_other_base {entries : List (Term × Term)} {L : List Term} {O : I
   · rw [raised, Returns_error]; exact ne
 
 open Elixir.Vsr.Replica in
-theorem emit_persist_base {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) :
-    Returns (Base · L O C) («emit_persist/1» v) := by
-  obtain ⟨entries, rfl⟩ := base.map
-  unfold «emit_persist/1»
-  dsimp only
-  simp only [Erlang.erlang.«is_map/1», Except.guard_ok, Term.true]
-  refine Returns.bind (update_other_base _ base) fun v' base' => ?_
-  refine Returns.bind (durable_total _) fun _ _ => ?_
-  refine read_total _ _ _ (by first | (simp; done) | fallback | (split <;> first | (simp; done) | fallback))
-    fun _ => ?_
-  exact emit_base base' _
-
-open Elixir.Vsr.Replica in
 theorem send_to_base {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C) (node message : Term) :
     Returns (Base · L O C) («send_to/3» v node message) := by
   unfold «send_to/3»
-  exact Returns.bind (emit_persist_base base) fun v' base' => emit_base base' _
+  exact emit_base base _
 
 open Elixir.Vsr.Replica in
 theorem broadcast_base (depth : Nat) {v : Term} {L : List Term} {O : Int} {C : Term} (base : Base v L O C)
@@ -145,8 +132,7 @@ theorem broadcast_base (depth : Nat) {v : Term} {L : List Term} {O : Int} {C : T
   obtain ⟨keys, keys_eq⟩ := mapset_to_list (Dispatcher.ofTable Erlang.program.fun_table depth) set
   unfold «broadcast/2»
   simp only [replicas, Except.pure_eq_ok, Except.ok_bind, keys_eq]
-  refine Returns.bind (emit_persist_base base) fun v' base' => ?_
-  refine reduce_list _ (Base · L O C) _ (fun x a holds => ?_) keys v' base'
+  refine reduce_list _ (Base · L O C) _ (fun x a holds => ?_) keys v base
   simp only [Erlang.program.«Elixir.Vsr.Replica:-broadcast/2-fun-0-/2».pure]
   exact emit_base holds _
 

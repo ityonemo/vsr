@@ -34,7 +34,8 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
     (event : NewStateEvent e v cmds n k) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer (s.procs p).commitNum)) (C_le : (s.procs p).commitNum ≤ L.length)
     (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (effects : Bound "effects" r .nil)
-    (sent : .newState v cmds n k p.val ∈ s.msgs) (k_le : k ≤ n) :
+    (sent : .newState v cmds n k p.val ∈ s.msgs) (k_le : k ≤ n)
+    (normal_lnv : (s.procs p).status = .normal → (s.procs p).lastNormalView = (s.procs p).viewNum) :
     Returns (Post ids p r s) («new_state_impl/2» (disp (depth + 2)) e r) := by
   obtain ⟨E, rfl⟩ := abs.map
   obtain ⟨Ev, rfl, -⟩ := Term.getMapKeys_eq_cons event.struct
@@ -103,7 +104,7 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
       exact install_post depth named abs mem effects base event.op logged event.commit logAbs (after' _ same)
         (by omega) k_le C_le
         { s.procs p with log := (s.procs p).log ++ cmds, commitNum := max (s.procs p).commitNum k }
-        rfl (by simp [hs]) rfl rfl (accept _ (Or.inl ⟨hs, by omega, rfl⟩))
+        rfl (by simp [hs]) rfl (normal_lnv hs) rfl rfl rfl (accept _ (Or.inl ⟨hs, by omega, rfl⟩))
     · have ne : ¬ (n : Int) - Ll.length = L.length := by omega
       simp only [statusTerm_normal, statusTerm_viewChange, status_eq, ne, ↓reduceIte, Term.true, Term.false,
         Except.andAlso_true, Except.andAlso_false, reduceCtorEq, Except.ok_bind]
@@ -122,7 +123,7 @@ theorem new_state_post (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Rep
           log := (s.procs p).log.take (s.procs p).commitNum ++ cmds
           status := .normal
           lastNormalView := (s.procs p).viewNum
-          commitNum := max (s.procs p).commitNum k } rfl rfl rfl rfl
+          commitNum := max (s.procs p).commitNum k } rfl rfl rfl rfl rfl rfl (by rw [List.take_take, Nat.min_self])
         (accept _ (Or.inr ⟨hs, by omega, rfl⟩))
     · have ne : ¬ (n : Int) - Ll.length = (s.procs p).commitNum := by omega
       simp only [ne, ↓reduceIte, Except.ok_bind]
@@ -143,14 +144,17 @@ theorem new_state_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.
     (event : NewStateEvent e v cmds n k) (named : Named (disp (depth + 2)) ids p r)
     (base : Base r L L.length (.integer C)) (C_le : C ≤ L.length) (effects : Bound "effects" r .nil)
     (k_le : k ≤ n)
-    (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
-    Refines ids p [.newState v cmds n k p.val] r r' effs :=
-  refines_of_route (fun s abs mem known => by
-    have hC : C = (s.procs p).commitNum := by
-      have := bound_unique base.commit abs.commit
-      simp only [Term.integer.injEq] at this; omega
-    subst hC
-    rw [route_new_state depth event]
-    exact new_state_post depth event named base C_le abs mem effects (known _ (by simp)) k_le) stepped
+    (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs]))
+    (s : Vrr.Sys c Term) (abs : Abs r (s.procs p)) (mem : Mem ids p r s) (sent : .newState v cmds n k p.val ∈ s.msgs)
+    (normal_lnv : (s.procs p).status = .normal → (s.procs p).lastNormalView = (s.procs p).viewNum) :
+    ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧ FixedKeys r r' ∧
+      Bound "effects" r' .nil ∧ DiskStep r r' effs := by
+  have hC : C = (s.procs p).commitNum := by
+    have := bound_unique base.commit abs.commit
+    simp only [Term.integer.injEq] at this; omega
+  subst hC
+  refine refines_at abs ?_ stepped
+  rw [route_new_state depth event]
+  exact new_state_post depth event named base C_le abs mem effects sent k_le normal_lnv
 
 end Elixir.Vsr.Laws.ReplicaCountersTest.Refine

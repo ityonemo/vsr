@@ -274,8 +274,22 @@ defmodule Vsr.Laws.ReplicaProperties do
   A replica as a server starts it for the first time (`VsrServer.init/1`):
   new, configured as `node_id` of the group `replicas`, with an empty disk.
   """
-  def fresh(node_id, replicas, cluster_size),
-    do: Replica.restore(Replica.new(Vsr.LawKv, {node_id, replicas, cluster_size}, []), [], nil)
+  def fresh(node_id, replicas, cluster_size), do: reboot(node_id, replicas, cluster_size, [], nil)
+
+  @doc """
+  A replica as a server restarts it (`VsrServer.init/1`): new, configured as
+  `node_id` of the group `replicas`, with the state machine `Vsr.LawKv.init/1`
+  gives, restored from the log `entries` and the durable state `durable`
+  (`nil` if none was written) that its disk holds. The state machine's
+  `peers` is left empty: it is the transport's configuration, which
+  `handle_commit/2` does not read.
+  """
+  def reboot(node_id, replicas, cluster_size, entries, durable) do
+    Vsr.LawKv
+    |> Replica.new({node_id, replicas, cluster_size}, [])
+    |> Replica.put_inner(%Vsr.LawKv{})
+    |> Replica.restore(entries, durable)
+  end
 
   @doc """
   Whether a replica as a server first starts it has consistent counters. A

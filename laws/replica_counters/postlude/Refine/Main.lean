@@ -75,7 +75,7 @@ structure Holds (d : Dispatcher) (ids : Vrr.Replica c → Term) (p : Vrr.Replica
 /-- A replica that keeps the fixed keys of one with consistent counters, and
 that the model abstracts, has consistent counters. -/
 theorem base_of_abs {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.Sys c Term}
-    {r r' : Term} {L : List Term} {O : Int} {C : Term} (base : Base r L O C) (fixed : Fixed r r')
+    {r r' : Term} {L : List Term} {O : Int} {C : Term} (base : Base r L O C) (fixed : FixedKeys r r')
     (abs : Abs r' (s.procs p)) (mem : Mem ids p r' s) (effects : Bound "effects" r' .nil) :
     ∃ (L' : List Term) (C' : Nat), Base r' L' L'.length (.integer C') := by
   obtain ⟨L', log, logAbs⟩ := abs.log
@@ -92,42 +92,47 @@ theorem base_of_abs {ids : Vrr.Replica c → Term} {p : Vrr.Replica c} {s : Vrr.
 /-- A step of the replica `p`, from a reachable state of the model that it
 holds of, refines the model: the model reaches, by steps of `p`, a state that
 the new replica holds of, in which every message the step sends is on the
-network. -/
+network; and its one write to disk keeps a disk that held `r` holding the
+replica, after any of its effects but none (§8). -/
 theorem step_refines (depth : Nat) {ids : Vrr.Replica c → Term} {p : Vrr.Replica c}
     {s : Vrr.Sys c Term} {r e r' effs : Term}
     (reach : Vrr.Reachable s) (holds : Holds (disp (depth + 2)) ids p r s) (event : Handled ids p s e)
     (stepped : Elixir.Vsr.Replica.«step/2» (disp (depth + 2)) r e = .ok (.tuple #[r', effs])) :
-    ∃ s', Steps p s s' ∧ Vrr.Reachable s' ∧ Holds (disp (depth + 2)) ids p r' s' ∧ Sent ids effs s'.msgs := by
+    ∃ s', Steps p s s' ∧ Vrr.Reachable s' ∧ Holds (disp (depth + 2)) ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧
+      DiskStep r r' effs := by
   obtain ⟨abs, mem, named, ⟨L, C, base⟩, effects⟩ := holds
   obtain ⟨VL, inv⟩ := Vrr.reachable_inv reach
-  suffices h : ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs ∧
-      Fixed r r' ∧ Bound "effects" r' .nil by
-    obtain ⟨s', steps, abs', mem', sent', fixed, effects'⟩ := h
+  suffices h : ∃ s', Steps p s s' ∧ Abs r' (s'.procs p) ∧ Mem ids p r' s' ∧ Sent ids effs s'.msgs (Vrr.committed (s'.procs p)) ∧
+      FixedKeys r r' ∧ Bound "effects" r' .nil ∧ DiskStep r r' effs by
+    obtain ⟨s', steps, abs', mem', sent', fixed, effects', disk⟩ := h
     exact ⟨s', steps, steps.reachable reach,
-      ⟨abs', mem', named.of_fixed fixed, base_of_abs base fixed abs' mem' effects', effects'⟩, sent'⟩
+      ⟨abs', mem', named.of_fixed fixed, base_of_abs base fixed abs' mem' effects', effects'⟩, sent', disk⟩
+  have C_le : C ≤ L.length := by
+    have hC := bound_unique base.commit abs.commit
+    simp only [Term.integer.injEq] at hC
+    obtain ⟨L', hL', logAbs⟩ := abs.log
+    have hL := list_inj (bound_unique base.log hL')
+    have := inv.commit_le p
+    rw [hL, logAbs.length]; omega
   cases event with
-  | request event => exact request_refines depth event named base effects stepped s abs mem (by simp)
+  | request event => exact request_refines depth event named base effects C_le stepped s abs mem (by simp)
   | getRequestNumber struct => exact get_request_number_refines depth struct effects stepped s abs mem (by simp)
   | prepare event sent =>
     obtain ⟨-, -, -, -, lt, -⟩ := inv.msg_inv _ sent
-    exact prepare_refines depth event named base effects (Nat.le_of_lt lt) stepped s abs mem (by simpa using sent)
+    exact prepare_refines depth event named base effects (Nat.le_of_lt lt) C_le stepped s abs mem (by simpa using sent)
   | prepareOk event sent => exact prepare_ok_refines depth event named base effects stepped s abs mem (by simpa using sent)
   | commit event sent => exact commit_refines depth event named base effects stepped s abs mem (by simpa using sent)
   | startViewChange event sent => exact svc_refines depth event named base effects stepped s abs mem (by simpa using sent)
   | doViewChange event sent =>
     exact dvc_refines depth event named base effects (fun _ h => own_dvc_of_reachable h) stepped s reach abs mem sent
-  | startView event sent => exact start_view_refines depth event named base effects stepped s abs mem (by simpa using sent)
+  | startView event sent =>
+    obtain ⟨-, -, -, le, -⟩ := inv.msg_inv _ sent
+    exact start_view_refines depth event named base effects le C_le stepped s reach abs mem sent
   | getState event sent => exact get_state_refines depth event named base effects stepped s abs mem (by simpa using sent)
   | newState event sent =>
     obtain ⟨-, R, -, -, -, -, -, le, -⟩ := inv.msg_inv _ sent
-    have C_le : C ≤ L.length := by
-      have hC := bound_unique base.commit abs.commit
-      simp only [Term.integer.injEq] at hC
-      obtain ⟨L', hL', logAbs⟩ := abs.log
-      have hL := list_inj (bound_unique base.log hL')
-      have := inv.commit_le p
-      rw [hL, logAbs.length]; omega
-    exact new_state_refines depth event named base C_le effects le stepped s abs mem (by simpa using sent)
+    exact new_state_refines depth event named base C_le effects le stepped s abs mem sent
+      (fun h => ((inv.normal_iff p).mp h))
   | heartbeat => exact heartbeat_refines depth named base effects stepped s abs mem (by simp)
   | timeout => exact timeout_refines depth named base effects stepped s abs mem (by simp)
 
